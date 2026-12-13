@@ -301,9 +301,12 @@ fn t2_fake_clock_limits_and_checkpoints() {
             .replace("cooldown_sec = 0", "cooldown_sec = 60"),
     );
     f.enable();
-    let bot = Bot::load(f.root.path(), "brief").unwrap();
     let calls = Counter(Cell::new(0));
-    let run = |now| bot.run(now, &calls).unwrap().outcome;
+    let run = |now| {
+        Bot::run(f.root.path(), "brief", now, &calls)
+            .unwrap()
+            .outcome
+    };
     assert!(matches!(run(10), Outcome::Success { .. }));
     f.write("inputs/item.txt", "two");
     assert!(matches!(run(69), Outcome::Skipped { reason: "cooldown" }));
@@ -504,4 +507,65 @@ fn t1_changed_declaration_cannot_publish_in_flight_result() {
     );
     assert!(!f.root.path().join("out/brief.md").exists());
     assert_eq!(f.receipts().len(), 1);
+}
+
+#[test]
+fn t3_existing_links_pause_before_chat() {
+    for relative in [".abot/state/runs", ".abot/bots/brief.toml"] {
+        let f = Fixture::new();
+        f.enable();
+        let original = f.root.path().join(relative);
+        let saved = f.root.path().join("saved");
+        fs::rename(&original, &saved).unwrap();
+        symlink(&saved, &original).unwrap();
+        let failed = f.cli(&["run", "brief"], 1);
+        assert_eq!(failed["reason"], "path_violation");
+        fs::remove_file(&original).unwrap();
+        fs::rename(&saved, &original).unwrap();
+        if relative.ends_with("runs") {
+            assert!(f.receipts().is_empty());
+        } else {
+            assert_eq!(failed["paused"], true);
+            assert_eq!(f.receipts(), [failed]);
+        }
+        assert_eq!(f.cli(&["run", "brief"], 0)["reason"], "paused");
+        f.no_request();
+        f.enable();
+        finish(f.begin(), answer("RESPONSE_MARKER"), 0);
+    }
+}
+
+#[test]
+fn t3_case_folded_roots_do_not_feed_back_into_inputs() {
+    let f = Fixture::new();
+    if !f.root.path().join("INPUTS").exists() {
+        // A distinct spelling is a separate directory on a case-sensitive volume.
+        f.write(
+            ".abot/bots/brief.toml",
+            &SPEC.replace("\"out\"", "\"INPUTS\""),
+        );
+        f.enable();
+        finish(f.begin(), answer("RESPONSE_MARKER"), 0);
+        assert_eq!(f.cli(&["run", "brief"], 0)["reason"], "unchanged");
+        return;
+    }
+    for (read, write) in [
+        ("inputs", "INPUTS"),
+        ("inputs", "INPUTS/nested"),
+        ("inputs/item.txt", "INPUTS"),
+    ] {
+        f.write(
+            ".abot/bots/brief.toml",
+            &SPEC
+                .replace("\"inputs\"", &format!("\"{read}\""))
+                .replace("\"out\"", &format!("\"{write}\"")),
+        );
+        f.enable();
+        let failed = f.cli(&["run", "brief"], 1);
+        assert_eq!(failed["reason"], "path_violation");
+        assert_eq!(failed["paused"], true);
+        assert_eq!(f.cli(&["run", "brief"], 0)["reason"], "paused");
+        assert!(!f.root.path().join("inputs/nested").exists());
+        f.no_request();
+    }
 }

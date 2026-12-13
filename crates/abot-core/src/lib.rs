@@ -249,6 +249,7 @@ impl Bot {
     pub fn enable(&self, confirm: &str) -> Result<()> {
         let (store, mut state) = Store::lock(&self.root, &self.declaration.id)?;
         self.verify(confirm)?;
+        store.runs()?;
         if state.confirmed != confirm {
             state.checkpoint = None;
         }
@@ -258,17 +259,35 @@ impl Bot {
         store.save(&state)
     }
 
-    pub fn run(&self, now: u64, chat: &impl Chat) -> Result<Receipt<'_>> {
+    pub fn run<'a>(root: &Path, id: &'a str, now: u64, chat: &impl Chat) -> Result<Receipt<'a>> {
+        if !identifier(id) {
+            return Err(Error::InvalidDeclaration);
+        }
         let start = Instant::now();
-        let d = &self.declaration;
-        let (store, mut state) = Store::lock(&self.root, &d.id)?;
-        self.verify(&state.confirmed)?;
-        let outcome = match self.attempt(&store, &mut state, now, chat) {
+        // Lock the trusted state first so a bad declaration path can still pause the bot.
+        let root = root.canonicalize()?;
+        let (store, mut state) = Store::lock(&root, id)?;
+        let attempt = match Self::load(&root, id) {
+            Ok(bot) => {
+                if state.confirmed != bot.fingerprint {
+                    return Err(Error::ConfirmationRequired);
+                }
+                let result = store
+                    .runs()
+                    .and_then(|_| bot.attempt(&store, &mut state, now, chat));
+                if result.is_err() {
+                    state.failures = state.failures.saturating_add(1);
+                    state.paused |= state.failures >= bot.declaration.limits.pause_after_failures;
+                }
+                result
+            }
+            Err(Error::PathViolation) => Err(Error::PathViolation),
+            Err(error) => return Err(error),
+        };
+        let outcome = match attempt {
             Ok(outcome) => outcome,
             Err(reason) => {
-                state.failures = state.failures.saturating_add(1);
-                state.paused = reason == Error::PathViolation
-                    || state.failures >= d.limits.pause_after_failures;
+                state.paused |= reason == Error::PathViolation;
                 store.save(&state)?;
                 Outcome::Failed {
                     reason,
@@ -277,12 +296,18 @@ impl Bot {
             }
         };
         let receipt = Receipt {
-            bot: &d.id,
+            bot: id,
             at: now,
             elapsed_ms: start.elapsed().as_millis(),
             outcome,
         };
-        store.record(&receipt)?;
+        if let Err(error) = store.record(&receipt) {
+            if error == Error::PathViolation && !state.paused {
+                state.paused = true;
+                store.save(&state)?;
+            }
+            return Err(error);
+        }
         // A missing receipt must never cause a retry to skip an uncommitted input.
         if let Outcome::Success { checkpoint, .. } = &receipt.outcome {
             state.checkpoint = Some(checkpoint.clone());
@@ -306,6 +331,8 @@ impl Bot {
         if let Some(reason) = state.skip(now, &d.limits) {
             return Ok(Outcome::Skipped { reason });
         }
+        let destination = || output(&self.root, &d.access, &d.id);
+        destination()?;
         let Some(input) = inputs(&self.root, &d.access.read_paths)? else {
             return Ok(Outcome::Skipped { reason: "empty" });
         };
@@ -315,9 +342,6 @@ impl Bot {
                 reason: "unchanged",
             });
         }
-        let destination = || output(&self.root, &d.access.write_paths, &d.id);
-        destination()?;
-
         // Reserve an attempt before crossing the runner boundary, including on timeout.
         if state.last_attempt.map(|t| t / 86400) != Some(now / 86400) {
             state.attempts = 0;

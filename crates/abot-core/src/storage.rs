@@ -101,10 +101,37 @@ pub(super) fn inputs(root: &Path, paths: &[PathBuf]) -> Result<Option<String>> {
     Ok(Some(json))
 }
 
-pub(super) fn output(root: &Path, paths: &[PathBuf], id: &str) -> Result<Option<PathBuf>> {
-    let Some(dir) = paths.first() else {
+// Compare actual ancestors so case folding and normalization cannot feed an
+// artifact back into the bot. Check existing prefixes before creating anything.
+fn identities(root: &Path, path: &Path) -> Result<Vec<(u64, u64)>> {
+    let mut current = root.to_owned();
+    let mut ids = Vec::new();
+    for part in path.components() {
+        current = checked(&current, Path::new(part.as_os_str()))?;
+        match current.symlink_metadata() {
+            Ok(m) => ids.push((m.dev(), m.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(ids)
+}
+
+pub(super) fn output(root: &Path, access: &super::Access, id: &str) -> Result<Option<PathBuf>> {
+    let Some(dir) = access.write_paths.first() else {
         return Ok(None);
     };
+    let writes = identities(root, dir)?;
+    for read in &access.read_paths {
+        let reads = identities(root, read)?;
+        let read_contains_write = reads.len() == read.components().count()
+            && reads.last().is_some_and(|id| writes.contains(id));
+        let write_contains_read = writes.len() == dir.components().count()
+            && writes.last().is_some_and(|id| reads.contains(id));
+        if read_contains_write || write_contains_read {
+            return Err(Error::PathViolation);
+        }
+    }
     let dir = directory(root, dir)?;
     let path = checked(&dir, Path::new(&format!("{id}.md")))?;
     if path.is_dir() {
@@ -153,7 +180,6 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
         };
-        directory(&dir, Path::new("runs"))?;
         Ok((
             Self {
                 _lock: lock,
@@ -165,11 +191,7 @@ impl Store {
     }
 
     pub fn runs(&self) -> Result<PathBuf> {
-        let dir = checked(&self.root, Path::new(".abot/state/runs"))?;
-        if !dir.is_dir() {
-            return Err(Error::PathViolation);
-        }
-        Ok(dir)
+        directory(&self.root, Path::new(".abot/state/runs"))
     }
 
     pub fn save(&self, state: &State) -> Result<()> {

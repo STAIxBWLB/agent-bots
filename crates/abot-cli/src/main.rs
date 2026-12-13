@@ -29,8 +29,7 @@ fn execute(args: &[&str]) -> Result<u8> {
                 .elapsed()
                 .map_err(|_| Error::StateUnavailable)?
                 .as_secs();
-            let bot = Bot::load(&root, id)?;
-            let receipt = bot.run(now, &chat)?;
+            let receipt = Bot::run(&root, id, now, &chat)?;
             println!("{}", json!(receipt));
             if matches!(receipt.outcome, Outcome::Failed { .. }) {
                 return Ok(1);
