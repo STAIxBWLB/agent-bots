@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::Instant;
 
 pub use OfflineRunner as OfflineChat;
+pub use process::install_interrupts;
 
 pub struct OfflineRunner {
     pub config: PathBuf,
@@ -88,7 +89,7 @@ fn resolve(name: &str, deadline: Instant, marker: Option<(&str, &str)>) -> Resul
         }
     }
     let stdout = process::capture(&mut command, deadline, 64 * 1024).map_err(|e| match e {
-        Error::Timeout => e,
+        Error::Timeout | Error::Interrupted => e,
         _ => Error::SkillUnavailable,
     })?;
     let skill: Resolved = serde_json::from_slice(&stdout).map_err(|_| Error::SkillUnavailable)?;
@@ -137,10 +138,13 @@ impl Runner for OfflineRunner {
                 .parent()
                 .ok_or(Error::InvalidProfile)?
                 .join("fixtures");
-            return profile.complete(&executable, agent, &request, start);
+            let result = profile.complete(&executable, agent, &request, start);
+            process::check_interrupt()?;
+            return result;
         }
         let profile = config.chat(request.kind, request.pii)?;
         let skill = resolve(request.skill, start + request.timeout, None)?;
+        process::resume_default_for_chat()?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
