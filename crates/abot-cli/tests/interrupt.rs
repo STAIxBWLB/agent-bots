@@ -2,10 +2,12 @@ use abot_core::Bot;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const SPEC: &str = r#"
@@ -54,25 +56,14 @@ fn executable(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: bool) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+fn setup(root: &Path, spec: &str, profile: &str, resolver: bool) -> Command {
     let bin = root.join("suite/abot/fixtures");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(root.join(".abot/bots")).unwrap();
-    fs::write(root.join(".abot/bots/brief.toml"), SPEC).unwrap();
+    fs::write(root.join(".abot/bots/brief.toml"), spec).unwrap();
     fs::write(root.join("item"), "INPUT_MARKER").unwrap();
     fs::write(root.join("SKILL.md"), "SKILL_MARKER").unwrap();
-    let marker = if host == "claude" {
-        "CLAUDECODE = '1'"
-    } else {
-        "CODEX_THREAD_ID = 'synthetic'"
-    };
-    let profile = format!(
-        "[agents.batch]\nhost = '{host}'\non_prem = true\n[agents.batch.attribution]\n{marker}\n"
-    );
     fs::write(root.join("suite/abot/config.toml"), profile).unwrap();
-    executable(&bin.join(format!("fake-{host}")), HOST);
     executable(
         &bin.join("askill"),
         if resolver {
@@ -88,23 +79,58 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
 "#
         },
     );
-    if closed {
-        fs::write(bin.join("closed"), "").unwrap();
-    }
-    let bot = Bot::load(&root, "brief").unwrap();
+    let bot = Bot::load(root, "brief").unwrap();
     bot.enable(bot.fingerprint()).unwrap();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_abot"));
     command
-        .current_dir(&root)
+        .current_dir(root)
         .args(["run", "brief"])
         .process_group(0)
         .env_clear()
         .env("PATH", &bin)
         .env("ASUITE_HOME", root.join("suite"))
-        .env("TMPDIR", &root)
+        .env("TMPDIR", root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
+
+fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let bin = root.join("suite/abot/fixtures");
+    let marker = if host == "claude" {
+        "CLAUDECODE = '1'"
+    } else {
+        "CODEX_THREAD_ID = 'synthetic'"
+    };
+    let profile = format!(
+        "[agents.batch]\nhost = '{host}'\non_prem = true\n[agents.batch.attribution]\n{marker}\n"
+    );
+    let mut command = setup(&root, SPEC, &profile, resolver);
+    executable(&bin.join(format!("fake-{host}")), HOST);
+    if closed {
+        fs::write(bin.join("closed"), "").unwrap();
+    }
+    interrupt(&root, &mut command, signal, group);
+    if resolver {
+        assert!(!bin.join("launched").exists());
+    } else {
+        let home = fs::read_to_string(bin.join("home")).unwrap();
+        assert!(!Path::new(home.trim()).exists());
+        fs::write(bin.join("retry"), "").unwrap();
+        let retry = command.output().unwrap();
+        assert!(retry.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&retry.stdout).unwrap()["status"],
+            "success"
+        );
+    }
+}
+
+fn interrupt(root: &Path, command: &mut Command, signal: Signal, group: bool) {
+    let bin = root.join("suite/abot/fixtures");
     let mut child = command.spawn().unwrap();
     let start = Instant::now();
     while !bin.join("ready").exists() {
@@ -155,19 +181,6 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     let data: Value = serde_json::from_slice(&fs::read(state.join("brief.json")).unwrap()).unwrap();
     assert!(data["checkpoint"].is_null());
     assert!(!root.join("out/brief.md").exists());
-    if resolver {
-        assert!(!bin.join("launched").exists());
-    } else {
-        let home = fs::read_to_string(bin.join("home")).unwrap();
-        assert!(!Path::new(home.trim()).exists());
-        fs::write(bin.join("retry"), "").unwrap();
-        let retry = command.output().unwrap();
-        assert!(retry.status.success());
-        assert_eq!(
-            serde_json::from_slice::<Value>(&retry.stdout).unwrap()["status"],
-            "success"
-        );
-    }
 }
 
 #[test]
@@ -187,4 +200,99 @@ fn interrupt_cleans_hosts_and_private_input_before_retry() {
 #[test]
 fn interrupt_reaps_resolver_before_any_host_starts() {
     run_case("codex", Signal::TERM, false, false, true);
+}
+
+fn chat(root: &Path, resolver: bool) -> (Command, TcpListener) {
+    let stub = TcpListener::bind("127.0.0.1:0").unwrap();
+    stub.set_nonblocking(true).unwrap();
+    let profile = format!(
+        "[profiles.batch]\naddress = '{}'\nmodel = 'synthetic'\non_prem = true\n",
+        stub.local_addr().unwrap()
+    );
+    let spec = SPEC.replace("runner = \"agent\"", "runner = \"chat\"");
+    (setup(root, &spec, &profile, resolver), stub)
+}
+
+#[test]
+fn interrupt_chat_resolver_reaps_child_without_http() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (mut command, stub) = chat(&root, true);
+    interrupt(&root, &mut command, Signal::TERM, false);
+    assert_eq!(
+        stub.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+// Drain the complete POST so the signal arrives during the HTTP response wait.
+fn pending_response(stub: &TcpListener, child: &mut Child) -> TcpStream {
+    let start = Instant::now();
+    let stream = loop {
+        match stub.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "run exited before POST"
+                );
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("{err}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut headers).unwrap() > 0);
+    }
+    assert!(headers.starts_with("POST /v1/chat/completions "));
+    let len = headers
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    reader.read_exact(&mut vec![0; len]).unwrap();
+    reader.into_inner()
+}
+
+#[test]
+fn interrupt_stalled_chat_terminates_by_signal_and_releases_lock() {
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (mut command, stub) = chat(&root, false);
+        let mut child = command.spawn().unwrap();
+        let stalled = pending_response(&stub, &mut child);
+        let sent = Instant::now();
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(signal.as_raw()));
+        assert!(sent.elapsed() < Duration::from_secs(3));
+        drop(stalled);
+
+        let mut retry = command.spawn().unwrap();
+        let mut stream = pending_response(&stub, &mut retry);
+        let body = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"synthetic"}}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(stream);
+        let out = retry.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"],
+            "success"
+        );
+    }
 }
