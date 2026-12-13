@@ -1,5 +1,7 @@
 # Offline chat run
 
+Build the CLI using the [standalone installation guide](../../README.md#install). It also explains how to check Suite availability.
+
 Use a disposable workspace with synthetic text files, a trusted `askill` on PATH and a loopback stub. The [integration tests](tests/b1.rs) provide all three. Run them from the repository root with Rust 1.93.
 
 ```sh
