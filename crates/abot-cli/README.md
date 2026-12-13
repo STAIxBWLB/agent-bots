@@ -25,3 +25,35 @@ Run `abot validate brief`, inspect the declaration, then use its SHA-256 with `a
 - A run reserves quota before invoking the adapter. Daily limits reset at UTC midnight. Exit 0 covers success and recorded skips, 1 covers refusal or failure, 2 indicates usage errors and 75 indicates lock contention.
 - Keep `.abot/state/` out of version control. It holds locks, confirmations, counters, checkpoints and JSON receipts under `runs/`. Only verified output followed by a saved receipt advances the checkpoint. A crash before checkpoint publication can replay the input.
 - Path checks assume a trusted local workspace and resolver. They do not provide OS isolation against concurrent filesystem mutation.
+
+# Offline agent runs
+
+The [B2 integration tests](tests/b2.rs) install a synthetic resolver and [fixture](tests/fixtures/host.sh) in a disposable suite. Run them with `cargo test --locked -p abot-cli --test b2 -- --test-threads=2`. Keep the suite and workspace local and trusted. This fixture protocol does not sandbox executables or use live provider CLIs.
+
+Set `run.runner = "agent"` in the declaration. B2 permits a subset of the four read tools below and the exact command `atask list`. The host receives only the declared subset as JSON. These entries do not authorize the parent to run commands. Choose one fixture in the separate suite profile for the declared run kind.
+
+```toml
+[agents.batch]
+host = "claude"
+on_prem = true
+[agents.batch.attribution]
+CLAUDECODE = "1"
+```
+
+- To exercise Codex, use `host = "codex"` and replace the attribution entry with `CODEX_THREAD_ID = "fixture-b2"`. Supply exactly one matching native marker. B2 restricts thread identifiers to nonempty printable ASCII without whitespace. For private input the selected profile must be on premises.
+- The only host paths are `abot/fixtures/fake-claude` and `abot/fixtures/fake-codex` under the suite home. Each run gets a fresh temporary working directory and home. The parent supplies the host configuration via `--settings` or `--config`, synthetic input via `--input`, and a one-based turn number via `--turn`.
+- Each process returns one JSON object, either `{"status":"continue"}` to request a new turn or `{"status":"done","text":"..."}` to finish. The parent limits process launches to `max_turns` and applies one deadline across skill resolution and all turns. The core verifies and publishes the artifact with the same policy as chat.
+- A clock rollback cannot replenish the daily quota. Only a later UTC day starts a new allowance.
+
+# Read-only status
+
+Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. Use `tools/list` to discover the four tools and `tools/call` to call one. No status request creates state or launches a runner.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `abot_list` | None | Valid bot IDs |
+| `abot_show` | `id` | Enablement, confirmation, pause and attempt counters |
+| `abot_runs` | Optional `id` | Latest 100 receipts with opaque run IDs, bot IDs, times and outcomes |
+| `abot_logs` | `run_id` from `abot_runs` | Timing, known reason, pause state and artifact hash where available |
+
+The server projects metadata only. It never reads artifact bodies or runner profiles for these queries.

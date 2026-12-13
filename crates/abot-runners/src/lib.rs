@@ -1,25 +1,31 @@
-//! B1 supports one non-streaming chat completion against a loopback stub.
-use abot_core::{Chat, Error, MAX_INPUT, Request, Result};
+//! Offline runners for loopback chat and isolated synthetic hosts.
+mod headless;
+mod process;
+use abot_core::{Error, MAX_INPUT, Request, Result, Runner};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-use wait_timeout::ChildExt;
+use std::process::Command;
+use std::time::Instant;
 
-pub struct OfflineChat {
+pub use OfflineRunner as OfflineChat;
+
+pub struct OfflineRunner {
     pub config: PathBuf,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
     profiles: HashMap<String, Profile>,
+    #[serde(default)]
+    agents: HashMap<String, headless::Profile>,
 }
 
 #[derive(Deserialize)]
@@ -44,11 +50,16 @@ fn limited_text(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-impl OfflineChat {
-    fn profile(&self, kind: &str, pii: bool) -> Result<Profile> {
+impl OfflineRunner {
+    fn config(&self) -> Result<Config> {
         let text = limited_text(&self.config).map_err(|_| Error::InvalidProfile)?;
-        let mut config: Config = toml::from_str(&text).map_err(|_| Error::InvalidProfile)?;
-        let profile = config.profiles.remove(kind).ok_or(Error::InvalidProfile)?;
+        toml::from_str(&text).map_err(|_| Error::InvalidProfile)
+    }
+}
+
+impl Config {
+    fn chat(&mut self, kind: &str, pii: bool) -> Result<Profile> {
+        let profile = self.profiles.remove(kind).ok_or(Error::InvalidProfile)?;
         if pii && (!profile.on_prem || !profile.address.ip().is_loopback()) {
             return Err(Error::PiiRequiresOnPrem);
         }
@@ -65,31 +76,22 @@ struct Resolved {
     skill_md: PathBuf,
 }
 
-fn resolve(name: &str, timeout: Duration) -> Result<String> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut child = Command::new("askill")
-        .args(["resolve", name, "--json"])
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| Error::SkillUnavailable)?;
-    match child.wait_timeout(timeout) {
-        Ok(Some(status)) if status.success() => (),
-        Ok(Some(_)) => return Err(Error::SkillUnavailable),
-        result => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if result.is_ok() {
-                Error::Timeout
-            } else {
-                Error::SkillUnavailable
-            });
+fn resolve(name: &str, deadline: Instant, marker: Option<(&str, &str)>) -> Result<String> {
+    let mut command = Command::new("askill");
+    command.args(["resolve", name, "--json"]);
+    if let Some((key, value)) = marker {
+        command.env_clear().env(key, value);
+        for var in ["PATH", "HOME", "ASUITE_HOME"] {
+            if let Some(value) = std::env::var_os(var) {
+                command.env(var, value);
+            }
         }
     }
-    stdout.rewind()?;
-    let skill: Resolved =
-        serde_json::from_reader(stdout.take(64 * 1024)).map_err(|_| Error::SkillUnavailable)?;
+    let stdout = process::capture(&mut command, deadline, 64 * 1024).map_err(|e| match e {
+        Error::Timeout => e,
+        _ => Error::SkillUnavailable,
+    })?;
+    let skill: Resolved = serde_json::from_slice(&stdout).map_err(|_| Error::SkillUnavailable)?;
     if !skill.skill_md.is_absolute() {
         return Err(Error::SkillUnavailable);
     }
@@ -115,7 +117,7 @@ struct Message {
     function_call: Option<serde_json::Value>,
 }
 
-impl Chat for OfflineChat {
+impl Runner for OfflineRunner {
     fn complete(&self, request: Request<'_>) -> Result<String> {
         let start = Instant::now();
         let remaining = || {
@@ -124,8 +126,21 @@ impl Chat for OfflineChat {
                 .checked_sub(start.elapsed())
                 .ok_or(Error::Timeout)
         };
-        let profile = self.profile(request.kind, request.pii)?;
-        let skill = resolve(request.skill, remaining()?)?;
+        let mut config = self.config()?;
+        if let Some(agent) = &request.agent {
+            let profile = config
+                .agents
+                .remove(request.kind)
+                .ok_or(Error::InvalidProfile)?;
+            let executable = self
+                .config
+                .parent()
+                .ok_or(Error::InvalidProfile)?
+                .join("fixtures");
+            return profile.complete(&executable, agent, &request, start);
+        }
+        let profile = config.chat(request.kind, request.pii)?;
+        let skill = resolve(request.skill, start + request.timeout, None)?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
