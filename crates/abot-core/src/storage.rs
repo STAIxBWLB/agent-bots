@@ -121,8 +121,18 @@ pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+struct BotLock(File);
+
+impl Drop for BotLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the open file description until exec.
+        // Release the lock now, even if that child still has a descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Store {
-    _lock: File,
+    _lock: BotLock,
     state: PathBuf,
     root: PathBuf,
 }
@@ -136,6 +146,7 @@ impl Store {
             fs::TryLockError::WouldBlock => Error::Busy,
             _ => Error::StateUnavailable,
         })?;
+        let lock = BotLock(lock);
         let state = checked(&dir, Path::new(&format!("{id}.json")))?;
         let data = match File::open(&state) {
             Ok(file) => serde_json::from_reader(file).map_err(|_| Error::StateUnavailable)?,
@@ -187,5 +198,30 @@ impl Store {
         tmp.persist_noclobber(dir.join(name))
             .map_err(|_| Error::StateUnavailable)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t2_lock_ends_with_run_even_if_a_descriptor_survives() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, _) = Store::lock(root.path(), "brief").unwrap();
+        // Stand in for a sibling thread forking before the child closes descriptors on exec.
+        let inherited = store._lock.0.try_clone().unwrap();
+        assert!(matches!(
+            Store::lock(root.path(), "brief"),
+            Err(Error::Busy)
+        ));
+        drop(store);
+        let next = Store::lock(root.path(), "brief").unwrap();
+        drop(inherited);
+        assert!(matches!(
+            Store::lock(root.path(), "brief"),
+            Err(Error::Busy)
+        ));
+        drop(next);
     }
 }
