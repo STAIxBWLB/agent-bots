@@ -40,7 +40,7 @@ on_prem = true
 CLAUDECODE = "1"
 ```
 
-- To exercise Codex, use `host = "codex"` and replace the attribution entry with `CODEX_THREAD_ID = "fixture-b2"`. Supply exactly one matching native marker. B2 restricts thread identifiers to nonempty printable ASCII without whitespace. For private input the selected profile must be on premises.
+- To exercise Codex, use `host = "codex"` and replace the attribution entry with `CODEX_THREAD_ID = "fixture-b2"`. Supply exactly one matching native marker. B2 accepts any nonempty thread identifier without whitespace, including non-ASCII ones, matching the ahub identity check. For private input the selected profile must be on premises.
 - The only host paths are `abot/fixtures/fake-claude` and `abot/fixtures/fake-codex` under the suite home. Each run gets a fresh temporary working directory and home. The parent supplies the host configuration via `--settings` or `--config`, synthetic input via `--input`, and a one-based turn number via `--turn`.
 - Each process returns one JSON object, either `{"status":"continue"}` to request a new turn or `{"status":"done","text":"..."}` to finish. The parent limits process launches to `max_turns` and applies one deadline across skill resolution and all turns. The core verifies and publishes the artifact with the same policy as chat.
 - A clock rollback cannot replenish the daily quota. Only a later UTC day starts a new allowance.
