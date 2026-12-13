@@ -1,0 +1,191 @@
+use super::{Error, MAX_INPUT, Receipt, Result, State};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use tempfile::NamedTempFile;
+
+pub(super) fn validate_relative(path: &Path) -> Result<()> {
+    let text = path.to_str().ok_or(Error::PathViolation)?;
+    if text.split('/').any(|part| {
+        part.is_empty()
+            || part.starts_with('.')
+            || part.contains(['\\', ':'])
+            || part.chars().any(char::is_control)
+    }) {
+        return Err(Error::PathViolation);
+    }
+    Ok(())
+}
+
+// Walk every component, including dangling links. Only a missing leaf is allowed.
+pub(super) fn checked(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    let mut parts = relative.components().peekable();
+    while let Some(component) = parts.next() {
+        let Component::Normal(name) = component else {
+            return Err(Error::PathViolation);
+        };
+        path.push(name);
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Ok(m) if m.is_file() && m.nlink() == 1 && parts.peek().is_none() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && parts.peek().is_none() => (),
+            _ => return Err(Error::PathViolation),
+        }
+    }
+    Ok(path)
+}
+
+fn directory(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for part in relative.components() {
+        path = checked(&path, Path::new(part.as_os_str()))?;
+        match fs::create_dir(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !path.symlink_metadata()?.is_dir() {
+                    return Err(Error::PathViolation);
+                }
+            }
+            other => other?,
+        }
+    }
+    Ok(path)
+}
+
+pub(super) fn read_text(path: &Path, limit: usize) -> Result<String> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| Error::InvalidInput)?;
+    if text.len() > limit {
+        return Err(Error::InvalidInput);
+    }
+    Ok(text)
+}
+
+pub(super) fn inputs(root: &Path, paths: &[PathBuf]) -> Result<Option<String>> {
+    let mut pending = paths.to_vec();
+    let mut files = BTreeMap::new();
+    let mut remaining = MAX_INPUT;
+    // Bound traversal as well as payload size, including empty directories.
+    let mut entries = 1024usize;
+    while let Some(relative) = pending.pop() {
+        entries = entries.checked_sub(1).ok_or(Error::InvalidInput)?;
+        validate_relative(&relative)?;
+        let path = checked(root, &relative)?;
+        if path.is_dir() {
+            for child in fs::read_dir(path)? {
+                if pending.len() >= entries {
+                    return Err(Error::InvalidInput);
+                }
+                pending.push(relative.join(child?.file_name()));
+            }
+        } else {
+            let text = read_text(&path, remaining).map_err(|_| Error::InvalidInput)?;
+            remaining = remaining
+                .checked_sub(relative.as_os_str().len() + text.len())
+                .ok_or(Error::InvalidInput)?;
+            files.insert(relative, text);
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let json = serde_json::to_string(&files).map_err(|_| Error::InvalidInput)?;
+    if json.len() > MAX_INPUT {
+        return Err(Error::InvalidInput);
+    }
+    Ok(Some(json))
+}
+
+pub(super) fn output(root: &Path, paths: &[PathBuf], id: &str) -> Result<Option<PathBuf>> {
+    let Some(dir) = paths.first() else {
+        return Ok(None);
+    };
+    let dir = directory(root, dir)?;
+    let path = checked(&dir, Path::new(&format!("{id}.md")))?;
+    if path.is_dir() {
+        return Err(Error::PathViolation);
+    }
+    Ok(Some(path))
+}
+
+pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::PathViolation)?)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|_| Error::StateUnavailable)?;
+    Ok(())
+}
+
+pub(super) struct Store {
+    _lock: File,
+    state: PathBuf,
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn lock(root: &Path, id: &str) -> Result<(Self, State)> {
+        let dir = directory(root, Path::new(".abot/state"))?;
+        let lock_path = checked(&dir, Path::new(&format!("{id}.lock")))?;
+        let lock = File::options().create(true).append(true).open(lock_path)?;
+        lock.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => Error::Busy,
+            _ => Error::StateUnavailable,
+        })?;
+        let state = checked(&dir, Path::new(&format!("{id}.json")))?;
+        let data = match File::open(&state) {
+            Ok(file) => serde_json::from_reader(file).map_err(|_| Error::StateUnavailable)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e.into()),
+        };
+        directory(&dir, Path::new("runs"))?;
+        Ok((
+            Self {
+                _lock: lock,
+                state,
+                root: root.to_owned(),
+            },
+            data,
+        ))
+    }
+
+    pub fn runs(&self) -> Result<PathBuf> {
+        let dir = checked(&self.root, Path::new(".abot/state/runs"))?;
+        if !dir.is_dir() {
+            return Err(Error::PathViolation);
+        }
+        Ok(dir)
+    }
+
+    pub fn save(&self, state: &State) -> Result<()> {
+        let state_path = self
+            .state
+            .strip_prefix(&self.root)
+            .map_err(|_| Error::PathViolation)?;
+        checked(&self.root, state_path)?;
+        atomic(
+            &self.state,
+            &serde_json::to_vec(state).map_err(|_| Error::StateUnavailable)?,
+        )
+    }
+
+    pub fn record(&self, receipt: &Receipt<'_>) -> Result<()> {
+        let dir = self.runs()?;
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        let suffix = tmp
+            .path()
+            .file_name()
+            .ok_or(Error::StateUnavailable)?
+            .to_string_lossy();
+        let name = format!("{}-{}-{suffix}.json", receipt.bot, receipt.at);
+        serde_json::to_writer(&mut tmp, receipt).map_err(|_| Error::StateUnavailable)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(dir.join(name))
+            .map_err(|_| Error::StateUnavailable)?;
+        Ok(())
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "abot-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+abot-core.workspace = true
+abot-runners.workspace = true
+
+[[bin]]
+name = "abot"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true
