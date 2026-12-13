@@ -111,7 +111,7 @@ struct Choice {
 struct Message {
     role: String,
     content: String,
-    tool_calls: Option<serde_json::Value>,
+    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
     function_call: Option<serde_json::Value>,
 }
 
@@ -175,7 +175,7 @@ impl Chat for OfflineChat {
         let message = choice.message;
         if choice.finish_reason != "stop"
             || message.role != "assistant"
-            || message.tool_calls.is_some()
+            || message.tool_calls.is_some_and(|calls| !calls.is_empty())
             || message.function_call.is_some()
         {
             return Err(Error::InvalidOutput);

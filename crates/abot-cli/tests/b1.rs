@@ -249,7 +249,10 @@ fn t1_confirmation_grants_and_pii() {
         "atask google drain",
         "sync",
     ] {
-        for field in ["allow_cmds", "mcp_tools"] {
+        for (field, reason) in [
+            ("allow_cmds", "forbidden_commands"),
+            ("mcp_tools", "forbidden_tools"),
+        ] {
             f.write(
                 ".abot/bots/brief.toml",
                 &SPEC.replace(
@@ -257,10 +260,10 @@ fn t1_confirmation_grants_and_pii() {
                     &format!("{field} = [\"{grant}\"]"),
                 ),
             );
-            assert_eq!(
-                f.cli(&["validate", "brief"], 1)["reason"],
-                "invalid_declaration"
-            );
+            let refusal = f.cli(&["validate", "brief"], 1);
+            assert_eq!(refusal["reason"], reason);
+            assert!(refusal["next"].as_str().unwrap().contains(field));
+            assert!(!refusal.to_string().contains(grant));
         }
     }
     for key in ["model", "account", "api_key", "secret"] {
@@ -568,4 +571,30 @@ fn t3_case_folded_roots_do_not_feed_back_into_inputs() {
         assert!(!f.root.path().join("inputs/nested").exists());
         f.no_request();
     }
+}
+
+#[test]
+fn t1_missing_bot_reports_safe_next_step() {
+    let f = Fixture::new();
+    let refusal = f.cli(&["run", "missing"], 1);
+    assert_eq!(refusal["reason"], "bot_not_found");
+    assert!(refusal["next"].as_str().unwrap().contains(".abot/bots/"));
+    f.no_request();
+}
+
+#[test]
+fn t3_empty_tool_list_is_text_but_calls_are_rejected() {
+    let f = Fixture::new();
+    f.enable();
+    let mut reply = answer("RESPONSE_MARKER");
+    reply["choices"][0]["message"]["tool_calls"] = json!([{"id":"SECRET_MARKER"}]);
+    assert_eq!(
+        finish(f.begin(), reply.clone(), 1)["reason"],
+        "invalid_output"
+    );
+    assert!(!f.root.path().join("out/brief.md").exists());
+    reply["choices"][0]["message"]["tool_calls"] = json!([]);
+    assert_eq!(finish(f.begin(), reply, 0)["status"], "success");
+    assert_eq!(f.receipts().len(), 2);
+    f.no_request();
 }

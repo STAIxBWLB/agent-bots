@@ -6,6 +6,36 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+// Keep guidance independent of declaration values, file contents and source errors.
+fn next_step(error: Error) -> &'static str {
+    match error {
+        Error::BotNotFound => "Check the workspace and the id in .abot/bots/<id>.toml.",
+        Error::ForbiddenCommands => "Remove all entries from access.allow_cmds for chat.",
+        Error::ForbiddenTools => "Remove all entries from access.mcp_tools for chat.",
+        Error::InvalidDeclaration => "Check the bot id, TOML schema, chat settings and limits.",
+        Error::ConfirmationRequired => {
+            "Review the declaration, run abot validate and confirm its fingerprint with abot enable."
+        }
+        Error::PiiRequiresOnPrem => "Select an on-premises loopback profile for this run kind.",
+        Error::InvalidProfile => {
+            "Check the run kind and loopback profile in the suite abot/config.toml."
+        }
+        Error::Busy => "Retry after the current run finishes.",
+        Error::StateUnavailable => "Check workspace access and the integrity of .abot/state.",
+        Error::PathViolation => {
+            "Check for links and overlapping or hidden paths before reconfirming."
+        }
+        Error::InvalidInput => "Check the input files for valid UTF-8 and the input size limit.",
+        Error::SkillUnavailable => "Check that askill resolve returns a readable skill file.",
+        Error::Timeout => "Check the skill resolver and stub response time against timeout_sec.",
+        Error::ChatFailed => "Check the configured loopback stub and its HTTP status.",
+        Error::InvalidOutput => {
+            "Check for one complete assistant text response without tool calls."
+        }
+        Error::OutputTooLarge => "Reduce the response to fit the wire and artifact limits.",
+    }
+}
+
 fn execute(args: &[&str]) -> Result<u8> {
     let root = env::current_dir()?;
     match args {
@@ -31,7 +61,8 @@ fn execute(args: &[&str]) -> Result<u8> {
                 .as_secs();
             let receipt = Bot::run(&root, id, now, &chat)?;
             println!("{}", json!(receipt));
-            if matches!(receipt.outcome, Outcome::Failed { .. }) {
+            if let Outcome::Failed { reason, .. } = receipt.outcome {
+                eprintln!("{}", json!({"next":next_step(reason)}));
                 return Ok(1);
             }
         }
@@ -53,7 +84,7 @@ fn main() -> ExitCode {
     match execute(args.strip_suffix(&["--json"]).unwrap_or(&args)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("{}", json!({"reason":error}));
+            eprintln!("{}", json!({"reason":error,"next":next_step(error)}));
             ExitCode::from(if error == Error::Busy { 75 } else { 1 })
         }
     }

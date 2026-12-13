@@ -14,6 +14,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(rename_all = "snake_case")]
 pub enum Error {
     InvalidDeclaration,
+    BotNotFound,
+    ForbiddenCommands,
+    ForbiddenTools,
     ConfirmationRequired,
     PiiRequiresOnPrem,
     InvalidProfile,
@@ -112,6 +115,12 @@ impl Declaration {
     fn validate(&self, id: &str) -> Result<()> {
         let a = &self.access;
         let l = &self.limits;
+        if !a.allow_cmds.is_empty() {
+            return Err(Error::ForbiddenCommands);
+        }
+        if !a.mcp_tools.is_empty() {
+            return Err(Error::ForbiddenTools);
+        }
         if self.schema != 1
             || self.id != id
             || self.name.trim().is_empty()
@@ -120,8 +129,6 @@ impl Declaration {
             || !identifier(&self.run.kind)
             || self.skills.names.len() != 1
             || !identifier(&self.skills.names[0])
-            || !a.allow_cmds.is_empty()
-            || !a.mcp_tools.is_empty()
             || a.read_paths.is_empty()
             || a.write_paths.len() != usize::from(self.mode != Mode::Observe)
             || l.max_turns == 0
@@ -221,7 +228,13 @@ impl Bot {
             return Err(Error::InvalidDeclaration);
         }
         let root = root.canonicalize()?;
-        let file = storage::checked(&root, Path::new(&format!(".abot/bots/{id}.toml")))?;
+        let mut file = root.clone();
+        for part in [".abot", "bots", &format!("{id}.toml")] {
+            file = storage::checked(&file, Path::new(part))?;
+            if !file.try_exists()? {
+                return Err(Error::BotNotFound);
+            }
+        }
         let raw = read_text(&file, 64 * 1024).map_err(|_| Error::InvalidDeclaration)?;
         let declaration: Declaration =
             toml::from_str(&raw).map_err(|_| Error::InvalidDeclaration)?;
