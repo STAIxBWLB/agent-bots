@@ -12,7 +12,7 @@ case "${0##*/}" in
     test -z "${CODEX_THREAD_ID-}" ;;
   fake-codex)
     test "$1" = "--config"
-    test "$CODEX_THREAD_ID" = "fixture-b2"
+    case "$CODEX_THREAD_ID" in fixture-b2|스레드-b2) ;; *) exit 1 ;; esac
     test -z "${CLAUDECODE-}" ;;
   *) exit 1 ;;
 esac
