@@ -96,9 +96,7 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     command
 }
 
-fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: bool) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+fn agent(root: &Path, host: &str, resolver: bool) -> Command {
     let bin = root.join("suite/abot/fixtures");
     let marker = if host == "claude" {
         "CLAUDECODE = '1'"
@@ -108,8 +106,16 @@ fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: boo
     let profile = format!(
         "[agents.batch]\nhost = '{host}'\non_prem = true\n[agents.batch.attribution]\n{marker}\n"
     );
-    let mut command = setup(&root, SPEC, &profile, resolver);
+    let command = setup(root, SPEC, &profile, resolver);
     executable(&bin.join(format!("fake-{host}")), HOST);
+    command
+}
+
+fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let bin = root.join("suite/abot/fixtures");
+    let mut command = agent(&root, host, resolver);
     if closed {
         fs::write(bin.join("closed"), "").unwrap();
     }
@@ -129,7 +135,7 @@ fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: boo
     }
 }
 
-fn interrupt(root: &Path, command: &mut Command, signal: Signal, group: bool) {
+fn start_ready(root: &Path, command: &mut Command) -> (Child, Pid) {
     let bin = root.join("suite/abot/fixtures");
     let mut child = command.spawn().unwrap();
     let start = Instant::now();
@@ -141,7 +147,6 @@ fn interrupt(root: &Path, command: &mut Command, signal: Signal, group: bool) {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(5));
     }
-    let leader = Pid::from_child(&child);
     let child_pid = Pid::from_raw(
         fs::read_to_string(bin.join("pid"))
             .unwrap()
@@ -151,6 +156,12 @@ fn interrupt(root: &Path, command: &mut Command, signal: Signal, group: bool) {
     )
     .unwrap();
     assert!(test_kill_process(child_pid).is_ok());
+    (child, child_pid)
+}
+
+fn interrupt(root: &Path, command: &mut Command, signal: Signal, group: bool) {
+    let (child, child_pid) = start_ready(root, command);
+    let leader = Pid::from_child(&child);
     let sent = Instant::now();
     if group {
         kill_process_group(leader, signal).unwrap();
@@ -193,6 +204,30 @@ fn interrupt_cleans_hosts_and_private_input_before_retry() {
             (Signal::HUP, false, false),
         ] {
             run_case(host, signal, group, closed, false);
+        }
+    }
+}
+
+#[test]
+fn interrupt_with_closed_stdout_preserves_failure_and_guidance() {
+    for close_stderr in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (mut child, host) = start_ready(&root, &mut agent(&root, "claude", false));
+        drop(child.stdout.take().unwrap());
+        if close_stderr {
+            drop(child.stderr.take().unwrap());
+        }
+        kill_process_group(Pid::from_child(&child), Signal::INT).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(test_kill_process(host), Err(rustix::io::Errno::SRCH));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        if !close_stderr {
+            assert!(!stderr.contains("panic"));
+            let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(diagnostic["reason"], "interrupted");
+            assert!(diagnostic["next"].as_str().unwrap().contains("retry"));
         }
     }
 }

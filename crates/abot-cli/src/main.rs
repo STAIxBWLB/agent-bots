@@ -4,6 +4,7 @@ use abot_core::{Bot, Error, Outcome, Result};
 use abot_runners::OfflineRunner;
 use serde_json::json;
 use std::env;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -68,9 +69,13 @@ fn execute(args: &[&str]) -> Result<u8> {
                 .map_err(|_| Error::StateUnavailable)?
                 .as_secs();
             let receipt = Bot::run(&root, id, now, &runner)?;
-            println!("{}", json!(receipt));
+            let printed = writeln!(io::stdout().lock(), "{}", json!(receipt));
             if let Outcome::Failed { reason, .. } = receipt.outcome {
-                eprintln!("{}", json!({"next":next_step(reason)}));
+                let mut diagnostic = json!({"next": next_step(reason)});
+                if printed.is_err() {
+                    diagnostic["reason"] = json!(reason);
+                }
+                let _ = writeln!(io::stderr().lock(), "{diagnostic}");
                 return Ok(1);
             }
         }
