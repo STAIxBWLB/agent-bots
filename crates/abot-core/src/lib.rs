@@ -1,4 +1,5 @@
-//! One confirmed, locked chat run. Only the core chooses artifact paths.
+//! One confirmed, locked bot run. Only the core chooses artifact paths.
+pub mod status;
 mod storage;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use storage::{Store, inputs, output, read_text};
 pub type Result<T> = std::result::Result<T, Error>;
 
 // Diagnostics cross the CLI and receipt boundary. Never attach source errors or payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
     InvalidDeclaration,
@@ -27,6 +28,9 @@ pub enum Error {
     SkillUnavailable,
     Timeout,
     ChatFailed,
+    AttributionRequired,
+    AgentFailed,
+    TurnLimit,
     InvalidOutput,
     OutputTooLarge,
 }
@@ -115,17 +119,21 @@ impl Declaration {
     fn validate(&self, id: &str) -> Result<()> {
         let a = &self.access;
         let l = &self.limits;
-        if !a.allow_cmds.is_empty() {
+        let agent = self.run.runner == "agent";
+        if a.allow_cmds.iter().any(|cmd| !agent || cmd != "atask list") {
             return Err(Error::ForbiddenCommands);
         }
-        if !a.mcp_tools.is_empty() {
+        if a.mcp_tools
+            .iter()
+            .any(|tool| !agent || !status::TOOLS.contains(&tool.as_str()))
+        {
             return Err(Error::ForbiddenTools);
         }
         if self.schema != 1
             || self.id != id
             || self.name.trim().is_empty()
             || self.task.trim().is_empty()
-            || self.run.runner != "chat"
+            || !(agent || self.run.runner == "chat")
             || !identifier(&self.run.kind)
             || self.skills.names.len() != 1
             || !identifier(&self.skills.names[0])
@@ -152,7 +160,14 @@ impl Declaration {
     }
 }
 
+pub struct Agent<'a> {
+    pub max_turns: u32,
+    pub tools: &'a [String],
+    pub commands: &'a [String],
+}
+
 pub struct Request<'a> {
+    pub agent: Option<Agent<'a>>,
     pub kind: &'a str,
     pub pii: bool,
     pub skill: &'a str,
@@ -161,7 +176,9 @@ pub struct Request<'a> {
     pub timeout: Duration,
 }
 
-pub trait Chat {
+pub use Runner as Chat;
+
+pub trait Runner {
     fn complete(&self, request: Request<'_>) -> Result<String>;
 }
 
@@ -181,7 +198,7 @@ impl State {
             return Some("paused");
         }
         let last = self.last_attempt?;
-        if now / 86400 == last / 86400 && self.attempts >= limits.max_runs_per_day {
+        if now / 86400 <= last / 86400 && self.attempts >= limits.max_runs_per_day {
             return Some("quota");
         }
         if now < last.saturating_add(limits.cooldown_sec.into()) {
@@ -272,7 +289,12 @@ impl Bot {
         store.save(&state)
     }
 
-    pub fn run<'a>(root: &Path, id: &'a str, now: u64, chat: &impl Chat) -> Result<Receipt<'a>> {
+    pub fn run<'a>(
+        root: &Path,
+        id: &'a str,
+        now: u64,
+        runner: &impl Runner,
+    ) -> Result<Receipt<'a>> {
         if !identifier(id) {
             return Err(Error::InvalidDeclaration);
         }
@@ -287,7 +309,7 @@ impl Bot {
                 }
                 let result = store
                     .runs()
-                    .and_then(|_| bot.attempt(&store, &mut state, now, chat));
+                    .and_then(|_| bot.attempt(&store, &mut state, now, runner));
                 if result.is_err() {
                     state.failures = state.failures.saturating_add(1);
                     state.paused |= state.failures >= bot.declaration.limits.pause_after_failures;
@@ -335,7 +357,7 @@ impl Bot {
         store: &Store,
         state: &mut State,
         now: u64,
-        chat: &impl Chat,
+        runner: &impl Runner,
     ) -> Result<Outcome> {
         let d = &self.declaration;
         if !d.enabled {
@@ -356,7 +378,10 @@ impl Bot {
             });
         }
         // Reserve an attempt before crossing the runner boundary, including on timeout.
-        if state.last_attempt.map(|t| t / 86400) != Some(now / 86400) {
+        if state
+            .last_attempt
+            .is_none_or(|last| now / 86400 > last / 86400)
+        {
             state.attempts = 0;
         }
         state.attempts = state.attempts.saturating_add(1);
@@ -364,7 +389,12 @@ impl Bot {
         store.save(state)?;
         let timeout = Duration::from_secs(d.limits.timeout_sec.into());
         let start = Instant::now();
-        let result = chat.complete(Request {
+        let result = runner.complete(Request {
+            agent: (d.run.runner == "agent").then_some(Agent {
+                max_turns: d.limits.max_turns,
+                tools: &d.access.mcp_tools,
+                commands: &d.access.allow_cmds,
+            }),
             kind: &d.run.kind,
             pii: d.run.pii,
             task: &d.task,

@@ -1,5 +1,7 @@
+mod mcp;
+
 use abot_core::{Bot, Error, Outcome, Result};
-use abot_runners::OfflineChat;
+use abot_runners::OfflineRunner;
 use serde_json::json;
 use std::env;
 use std::path::PathBuf;
@@ -10,15 +12,20 @@ use std::time::SystemTime;
 fn next_step(error: Error) -> &'static str {
     match error {
         Error::BotNotFound => "Check the workspace and the id in .abot/bots/<id>.toml.",
-        Error::ForbiddenCommands => "Remove all entries from access.allow_cmds for chat.",
-        Error::ForbiddenTools => "Remove all entries from access.mcp_tools for chat.",
-        Error::InvalidDeclaration => "Check the bot id, TOML schema, chat settings and limits.",
+        Error::ForbiddenCommands => "Check access.allow_cmds against the runner allowlist.",
+        Error::ForbiddenTools => "Check access.mcp_tools against the runner allowlist.",
+        Error::InvalidDeclaration => "Check the bot id, TOML schema, runner settings and limits.",
         Error::ConfirmationRequired => {
             "Review the declaration, run abot validate and confirm its fingerprint with abot enable."
         }
-        Error::PiiRequiresOnPrem => "Select an on-premises loopback profile for this run kind.",
+        Error::PiiRequiresOnPrem => "Select an on-premises profile for this run kind.",
+        Error::AttributionRequired => {
+            "Check the native attribution marker for the selected fixture host."
+        }
+        Error::AgentFailed => "Check the isolated fixture executable and its turn protocol.",
+        Error::TurnLimit => "Check the fixture turn count against max_turns.",
         Error::InvalidProfile => {
-            "Check the run kind and loopback profile in the suite abot/config.toml."
+            "Check the run kind and matching profile in the suite abot/config.toml."
         }
         Error::Busy => "Retry after the current run finishes.",
         Error::StateUnavailable => "Check workspace access and the integrity of .abot/state.",
@@ -27,11 +34,9 @@ fn next_step(error: Error) -> &'static str {
         }
         Error::InvalidInput => "Check the input files for valid UTF-8 and the input size limit.",
         Error::SkillUnavailable => "Check that askill resolve returns a readable skill file.",
-        Error::Timeout => "Check the skill resolver and stub response time against timeout_sec.",
+        Error::Timeout => "Check the skill resolver and runner response time against timeout_sec.",
         Error::ChatFailed => "Check the configured loopback stub and its HTTP status.",
-        Error::InvalidOutput => {
-            "Check for one complete assistant text response without tool calls."
-        }
+        Error::InvalidOutput => "Check the runner response format and nonempty text output.",
         Error::OutputTooLarge => "Reduce the response to fit the wire and artifact limits.",
     }
 }
@@ -39,6 +44,7 @@ fn next_step(error: Error) -> &'static str {
 fn execute(args: &[&str]) -> Result<u8> {
     let root = env::current_dir()?;
     match args {
+        ["mcp"] => mcp::serve(&root)?,
         ["validate", id] => {
             let bot = Bot::load(&root, id)?;
             println!("{}", json!({"fingerprint": bot.fingerprint()}));
@@ -52,14 +58,14 @@ fn execute(args: &[&str]) -> Result<u8> {
                 .map(PathBuf::from)
                 .or_else(|| env::home_dir().map(|home| home.join(".agenthub/suite")))
                 .ok_or(Error::InvalidProfile)?;
-            let chat = OfflineChat {
+            let runner = OfflineRunner {
                 config: suite.join("abot/config.toml"),
             };
             let now = SystemTime::UNIX_EPOCH
                 .elapsed()
                 .map_err(|_| Error::StateUnavailable)?
                 .as_secs();
-            let receipt = Bot::run(&root, id, now, &chat)?;
+            let receipt = Bot::run(&root, id, now, &runner)?;
             println!("{}", json!(receipt));
             if let Outcome::Failed { reason, .. } = receipt.outcome {
                 eprintln!("{}", json!({"next":next_step(reason)}));
@@ -68,7 +74,7 @@ fn execute(args: &[&str]) -> Result<u8> {
         }
         _ => {
             eprintln!(
-                "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json]"
+                "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | mcp"
             );
             return Ok(2);
         }
@@ -79,6 +85,10 @@ fn execute(args: &[&str]) -> Result<u8> {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let Some(args) = args.iter().map(|s| s.to_str()).collect::<Option<Vec<_>>>() else {
+        eprintln!(
+            "{}",
+            json!({"reason":"non_utf8_argument","next":"Pass only UTF-8 arguments to abot."})
+        );
         return ExitCode::from(2);
     };
     match execute(args.strip_suffix(&["--json"]).unwrap_or(&args)) {

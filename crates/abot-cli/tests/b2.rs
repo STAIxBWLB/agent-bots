@@ -1,0 +1,416 @@
+use abot_core::{Bot, Outcome, Request, Result, Runner};
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const SPEC: &str = r#"
+schema = 1
+id = "brief"
+name = "NAME_MARKER"
+enabled = true
+mode = "report"
+task = "PROMPT_MARKER"
+[run]
+runner = "agent"
+kind = "batch"
+pii = true
+[skills]
+use = ["synthetic"]
+[access]
+read_paths = ["inputs"]
+write_paths = ["out"]
+mcp_tools = ["abot_show"]
+allow_cmds = ["atask list"]
+[limits]
+max_turns = 2
+timeout_sec = 2
+max_runs_per_day = 10
+cooldown_sec = 0
+pause_after_failures = 2
+"#;
+
+const HOSTS: [(&str, &str); 2] = [
+    ("claude", "CLAUDECODE = '1'"),
+    ("codex", "CODEX_THREAD_ID = 'fixture-b2'"),
+];
+const BIN: &str = "suite/abot/fixtures";
+
+struct Fixture(TempDir);
+
+fn clean(bytes: &[u8]) {
+    let data = String::from_utf8_lossy(bytes);
+    assert!(!data.contains("MARKER") && !data.contains("fixture-b2"));
+}
+
+fn checked(out: Output, code: i32) -> Vec<u8> {
+    clean(&out.stdout);
+    clean(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    if out.stdout.is_empty() {
+        out.stderr
+    } else {
+        out.stdout
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let f = Self(tempfile::tempdir().unwrap());
+        for dir in [".abot/bots", "inputs", BIN] {
+            fs::create_dir_all(f.root().join(dir)).unwrap();
+        }
+        f.write(".abot/bots/brief.toml", SPEC);
+        f.write("inputs/item", "INPUT_MARKER");
+        f.write("SKILL.md", "SKILL_MARKER");
+        f.executable(
+            "askill",
+            r#"#!/bin/sh
+echo called >> resolver-calls
+test -z "${AGENTHUB_PEER_ID-}${TEST_SECRET-}" || exit 1
+case "${CLAUDECODE-}:${CODEX_THREAD_ID-}" in
+  1:|:fixture-b2) ;;
+  *) exit 1 ;;
+esac
+printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
+"#,
+        );
+        for (host, _) in HOSTS {
+            f.executable(&format!("fake-{host}"), include_str!("fixtures/host.sh"));
+        }
+        f
+    }
+
+    fn root(&self) -> &Path {
+        self.0.path()
+    }
+    fn write(&self, name: &str, data: &str) {
+        fs::write(self.root().join(name), data).unwrap();
+    }
+    fn executable(&self, name: &str, src: &str) {
+        let file = self.root().join(BIN).join(name);
+        fs::write(&file, src).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fn profile(&self, host: &str, marker: &str, on_prem: bool, mode: &str) {
+        self.write("suite/abot/config.toml", &format!("[agents.batch]\nhost = '{host}'\non_prem = {on_prem}\n[agents.batch.attribution]\n{marker}\n"));
+        self.write(&format!("{BIN}/mode"), &format!("{mode}\n"));
+    }
+    fn command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_abot"));
+        c.current_dir(self.root())
+            .env_clear()
+            .env("PATH", self.root().join(BIN))
+            .env("ASUITE_HOME", self.root().join("suite"))
+            .env("TEST_SECRET", "SECRET_MARKER")
+            .env("AGENTHUB_PEER_ID", "private")
+            .env("CLAUDECODE", "1")
+            .env("CODEX_THREAD_ID", "wrong");
+        c
+    }
+    fn run(&self, code: i32) -> Value {
+        let out = self
+            .command()
+            .args(["run", "brief", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&checked(out, code)).unwrap()
+    }
+    fn enable(&self) {
+        let bot = Bot::load(self.root(), "brief").unwrap();
+        bot.enable(bot.fingerprint()).unwrap();
+    }
+    fn launches(&self, expected: usize) {
+        let dir = self.root().join(BIN);
+        if expected == 0 {
+            assert!(!dir.join("launches").exists());
+            assert!(!self.root().join("resolver-calls").exists());
+            return;
+        }
+        let config: Value =
+            serde_json::from_slice(&fs::read(dir.join("config-copy")).unwrap()).unwrap();
+        assert_eq!(
+            config,
+            json!({"mcp_tools":["abot_show"],"allow_cmds":["atask list"]})
+        );
+        let entries = fs::read_to_string(dir.join("launches")).unwrap();
+        assert_eq!(entries.lines().count(), expected);
+        for (i, line) in entries.lines().enumerate() {
+            let parts: Vec<_> = line.split('|').collect();
+            assert_eq!(parts[2], (i + 1).to_string());
+            assert!(!Path::new(parts[1]).exists());
+            let pid = parts[0].parse::<u32>().unwrap();
+            assert!(
+                !Command::new("/bin/kill")
+                    .arg("-0")
+                    .arg(pid.to_string())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+    fn mcp(&self, requests: Vec<Value>) -> Vec<Value> {
+        let mut child = self
+            .command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for (i, mut req) in requests.into_iter().enumerate() {
+            req["jsonrpc"] = json!("2.0");
+            if req["method"] != "notifications/initialized" {
+                req["id"] = json!(i);
+            }
+            writeln!(stdin, "{req}").unwrap();
+        }
+        drop(stdin);
+        let data = checked(child.wait_with_output().unwrap(), 0);
+        serde_json::Deserializer::from_slice(&data)
+            .into_iter::<Value>()
+            .map(|v| v.unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn t1_both_hosts_share_receipts_and_cleanup() {
+    for (mode, code, launches, reason) in [
+        ("success", 0, 2, ""),
+        ("exhaust", 1, 2, "turn_limit"),
+        ("timeout", 1, 1, "timeout"),
+        ("closed", 1, 1, "timeout"),
+    ] {
+        let mut schema = None;
+        for (host, marker) in HOSTS {
+            let f = Fixture::new();
+            f.profile(host, marker, true, mode);
+            f.enable();
+            let start = Instant::now();
+            let receipt = f.run(code);
+            assert!(start.elapsed() < Duration::from_secs(8));
+            let names = receipt
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Some(prior) = schema.replace(names.clone()) {
+                assert_eq!(names, prior);
+            }
+            let file = fs::read_dir(f.root().join(".abot/state/runs"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let raw = fs::read(file).unwrap();
+            clean(&raw);
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), receipt);
+            let artifact = f.root().join("out/brief.md");
+            if code == 0 {
+                assert_eq!(receipt["status"], "success");
+                assert_eq!(
+                    receipt["artifact_sha256"],
+                    abot_core::digest(b"RESPONSE_MARKER")
+                );
+                assert_eq!(fs::read_to_string(artifact).unwrap(), "RESPONSE_MARKER");
+                assert_eq!(f.run(0)["reason"], "unchanged");
+            } else {
+                assert_eq!(receipt["reason"], reason);
+                assert!(!artifact.exists());
+                let state: Value = serde_json::from_slice(
+                    &fs::read(f.root().join(".abot/state/brief.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(state["checkpoint"].is_null());
+            }
+            f.launches(launches);
+        }
+    }
+}
+
+#[test]
+fn t2_launch_requires_native_attribution_safe_grants_and_route() {
+    for (host, marker) in HOSTS {
+        for bad in [
+            "",
+            "CLAUDECODE = '0'",
+            "CODEX_THREAD_ID = 'bad id'",
+            "CLAUDECODE = '1'\nCODEX_THREAD_ID = 'both'",
+        ] {
+            let f = Fixture::new();
+            f.profile(host, bad, true, "success");
+            f.enable();
+            assert_eq!(f.run(1)["reason"], "attribution_required");
+            f.launches(0);
+        }
+        let f = Fixture::new();
+        f.profile(host, marker, false, "success");
+        f.enable();
+        assert_eq!(f.run(1)["reason"], "pii_requires_on_prem");
+        f.launches(0);
+        f.profile(host, marker, true, "success");
+        for bad in [
+            "send",
+            "approve",
+            "complete",
+            "sync",
+            "abot_show *",
+            "atask list && send",
+        ] {
+            for (from, reason) in [
+                ("atask list", "forbidden_commands"),
+                ("abot_show", "forbidden_tools"),
+            ] {
+                f.write(".abot/bots/brief.toml", &SPEC.replace(from, bad));
+                assert_eq!(f.run(1)["reason"], reason);
+                f.launches(0);
+            }
+        }
+    }
+}
+
+fn tool(name: &str, arguments: Value) -> Value {
+    json!({"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+#[test]
+fn t2_mcp_only_projects_safe_read_fields() {
+    let f = Fixture::new();
+    f.profile("codex", HOSTS[1].1, true, "success");
+    let init = json!({"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+    let before = f.mcp(vec![
+        init.clone(),
+        json!({"method":"notifications/initialized"}),
+        json!({"method":"tools/list"}),
+        tool("abot_show", json!({"id":"brief"})),
+    ]);
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[0]["result"]["protocolVersion"], "2025-06-18");
+    let names = before[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["abot_list", "abot_show", "abot_runs", "abot_logs"]);
+    assert_eq!(before[2]["result"]["structuredContent"]["confirmed"], false);
+    assert!(!f.root().join(".abot/state").exists());
+    f.enable();
+    f.run(0);
+    let state = f.root().join(".abot/state/brief.json");
+    let saved = fs::read(&state).unwrap();
+    let runs = f.root().join(".abot/state/runs");
+    let receipt = fs::read_dir(&runs).unwrap().next().unwrap().unwrap().path();
+    let mut data: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    data["prompt"] = json!("PROMPT_MARKER");
+    data["credential"] = json!("SECRET_MARKER");
+    data["reason"] = json!("BODY_MARKER");
+    data["artifact_sha256"] = json!("BAD_MARKER");
+    fs::write(&receipt, data.to_string()).unwrap();
+    let output = f.mcp(vec![
+        init.clone(),
+        tool("abot_list", json!({})),
+        tool("abot_show", json!({"id":"brief"})),
+        tool("abot_runs", json!({"id":"brief"})),
+        tool("abot_run", json!({})),
+        tool("abot_show", json!({"id":"../MARKER"})),
+        tool("abot_list", json!({"extra":"MARKER"})),
+    ]);
+    assert_eq!(
+        output[1]["result"]["structuredContent"]["bots"],
+        json!(["brief"])
+    );
+    assert_eq!(output[2]["result"]["structuredContent"]["confirmed"], true);
+    let id = &output[3]["result"]["structuredContent"]["runs"][0]["run_id"];
+    assert!(id.is_string());
+    assert_eq!(output[4]["error"]["code"], -32602);
+    assert_eq!(output[5]["result"]["isError"], true);
+    assert_eq!(output[6]["error"]["code"], -32602);
+    let logs = tool("abot_logs", json!({"run_id":id}));
+    let answer = f.mcp(vec![init.clone(), logs.clone()]);
+    assert_eq!(
+        answer[1]["result"]["structuredContent"]["status"],
+        "success"
+    );
+    assert_eq!(fs::read(&state).unwrap(), saved);
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), 1);
+    fs::remove_file(&receipt).unwrap();
+    symlink(f.root().join("SKILL.md"), &receipt).unwrap();
+    let denied = f.mcp(vec![init, logs]);
+    assert_eq!(denied[1]["result"]["isError"], true);
+    f.launches(2);
+}
+
+struct Count(Cell<u32>);
+impl Runner for Count {
+    fn complete(&self, _: Request<'_>) -> Result<String> {
+        self.0.set(self.0.get() + 1);
+        Ok("synthetic".into())
+    }
+}
+
+#[test]
+fn t3_utc_rollback_does_not_restore_attempts() {
+    let f = Fixture::new();
+    f.write(
+        ".abot/bots/brief.toml",
+        &SPEC.replace("day = 10", "day = 1"),
+    );
+    f.enable();
+    let count = Count(Cell::new(0));
+    let run = |now| Bot::run(f.root(), "brief", now, &count).unwrap().outcome;
+    assert!(matches!(run(86401), Outcome::Success { .. }));
+    f.write("inputs/item", "changed");
+    for now in [86402, 86399, 86403] {
+        assert!(matches!(run(now), Outcome::Skipped { reason: "quota" }));
+    }
+    assert_eq!(count.0.get(), 1);
+    assert!(matches!(run(172800), Outcome::Success { .. }));
+    assert_eq!(count.0.get(), 2);
+}
+
+#[test]
+fn t3_invalid_argument_is_actionable_and_private() {
+    let f = Fixture::new();
+    let mut bytes = b"SECRET_MARKER".to_vec();
+    bytes.push(255);
+    let out = f
+        .command()
+        .arg("run")
+        .arg(OsStr::from_bytes(&bytes))
+        .output()
+        .unwrap();
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&checked(out, 2)).unwrap();
+    assert_eq!(error["reason"], "non_utf8_argument");
+    assert!(error["next"].as_str().unwrap().contains("UTF-8"));
+    assert!(!f.root().join(".abot/state").exists());
+}
+
+#[test]
+fn t1_agent_path_violation_pauses_without_starting_host() {
+    let f = Fixture::new();
+    f.profile("claude", HOSTS[0].1, true, "success");
+    f.enable();
+    let outside = tempfile::tempdir().unwrap();
+    let out = f.root().join("out");
+    symlink(outside.path(), &out).unwrap();
+    assert_eq!(f.run(1)["reason"], "path_violation");
+    fs::remove_file(out).unwrap();
+    assert_eq!(f.run(0)["reason"], "paused");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    f.launches(0);
+}
