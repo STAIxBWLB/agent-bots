@@ -86,10 +86,6 @@ impl Run {
     }
 }
 
-// Validated paths have no control characters. Quotes can double their bytes,
-// plus two delimiters and a comma per ID, brackets and the old receipt budget.
-const MAX_RECEIPT: usize = 2 * super::MAX_INPUT + 3 * storage::MAX_ENTRIES + 2 + 4096;
-
 pub(super) fn visit_runs(
     root: &Path,
     bot: Option<&str>,
@@ -114,7 +110,8 @@ pub(super) fn visit_runs(
             continue;
         }
         let file = storage::checked(&dir, path)?;
-        let raw = storage::read_text(&file, MAX_RECEIPT).map_err(|_| Error::StateUnavailable)?;
+        let raw =
+            storage::read_text(&file, storage::MAX_RECEIPT).map_err(|_| Error::StateUnavailable)?;
         let run: Run = serde_json::from_str(&raw).map_err(|_| Error::StateUnavailable)?;
         if bot.is_some_and(|id| id != run.bot) {
             continue;

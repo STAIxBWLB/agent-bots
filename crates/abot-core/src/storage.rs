@@ -69,6 +69,10 @@ pub(super) fn read_text(path: &Path, limit: usize) -> Result<String> {
 
 pub(super) const MAX_ENTRIES: usize = 1024;
 
+// Validated paths have no control characters. Quotes can double their bytes,
+// plus two delimiters and a comma per ID, brackets and the old receipt budget.
+pub(super) const MAX_RECEIPT: usize = 2 * MAX_INPUT + 3 * MAX_ENTRIES + 2 + 4096;
+
 pub(super) struct Inputs {
     pub json: String,
     pub items: Vec<String>,
@@ -358,8 +362,6 @@ impl Store {
         if !target.try_exists()? {
             return Ok(None);
         }
-        // Same bound as status::visit_runs, including escaped item names.
-        const MAX_RECEIPT: usize = 2 * MAX_INPUT + 3 * MAX_ENTRIES + 2 + 4096;
         let raw = read_text(&target, MAX_RECEIPT).map_err(|_| Error::StateUnavailable)?;
         let saved: RecordedReceipt =
             serde_json::from_str(&raw).map_err(|_| Error::StateUnavailable)?;

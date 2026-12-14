@@ -949,16 +949,19 @@ fn t19_upgrade_does_not_guess_from_bot_and_second() {
     let bytes = fs::read(&legacy).unwrap();
     fs::write(f.root().join(STATE), reserved.to_string()).unwrap();
 
-    assert_eq!(f.run(0)["status"], "success");
+    f.enable(f.bot().fingerprint(), 0);
     assert_eq!(fs::read(legacy).unwrap(), bytes);
     let runs = f.receipts();
-    assert_eq!(runs.len(), 3);
+    assert_eq!(runs.len(), 2);
     assert!(
         runs.iter()
             .any(|r| r["reason"] == "interrupted" && r["at"] == reserved["last_attempt"])
     );
+    let state = f.state();
+    assert!(state["checkpoint"].is_null());
+    assert!(state.get("private_dir").is_none());
+    assert_eq!(f.run(0)["status"], "success");
     assert_eq!(f.state()["attempts"], 2);
-    assert!(f.state().get("private_dir").is_none());
 }
 
 #[test]
