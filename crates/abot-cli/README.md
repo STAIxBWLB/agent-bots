@@ -55,6 +55,7 @@ CLAUDECODE = "1"
 - Once confirmed, the bot removes its staging files in state and the currently declared output directory. A chat or agent attempt with no receipt gets an `interrupted` receipt at its original time. It counts once against quota and the pause limit. `run` then applies the usual limits. Explicit `enable` resets failures and resumes the bot.
 - If a signal ends a chat run during the HTTP request, the next `run` or `enable` removes the empty temporary home and records one `interrupted` failure for the reserved attempt.
 - Even when cleanup fails, the bot saves the actual outcome and blocks further runs until cleanup succeeds. After cleanup and confirmation, recovery uses the existing receipt to restore the checkpoint and reset failures on success or count one failure, without adding a second receipt for that attempt.
+- If an older build was killed after publishing a receipt named by file number but before saving state, an upgrade records `interrupted` and may replay the input because two runs can share the same bot and timestamp.
 - Recovery after power loss depends on the files that survived.
 
 # Compare daily coverage offline

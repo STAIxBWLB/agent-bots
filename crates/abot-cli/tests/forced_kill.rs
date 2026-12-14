@@ -2,7 +2,7 @@ use abot_core::{Bot, status};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -934,6 +934,31 @@ fn t19_ac3_run_settles_published_failure() {
 fn t19_ac3_enable_settles_before_reset() {
     after_publication(false, true);
     after_publication(true, true);
+}
+
+#[test]
+fn t19_upgrade_does_not_guess_from_bot_and_second() {
+    let f = Fixture::new("codex", "normal", SPEC);
+    let reserved = publish(&f, false, 0);
+    let dir = f.root().join(".abot/state/runs");
+    let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    // Older builds published the staging inode and left no reservation key.
+    let ino = file.metadata().unwrap().ino();
+    let legacy = dir.join(format!("brief-{}-{ino}.json", reserved["last_attempt"]));
+    fs::rename(file, &legacy).unwrap();
+    let bytes = fs::read(&legacy).unwrap();
+    fs::write(f.root().join(STATE), reserved.to_string()).unwrap();
+
+    assert_eq!(f.run(0)["status"], "success");
+    assert_eq!(fs::read(legacy).unwrap(), bytes);
+    let runs = f.receipts();
+    assert_eq!(runs.len(), 3);
+    assert!(
+        runs.iter()
+            .any(|r| r["reason"] == "interrupted" && r["at"] == reserved["last_attempt"])
+    );
+    assert_eq!(f.state()["attempts"], 2);
+    assert!(f.state().get("private_dir").is_none());
 }
 
 #[test]
