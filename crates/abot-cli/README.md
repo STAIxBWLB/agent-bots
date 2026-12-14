@@ -25,7 +25,7 @@ Run `abot validate brief`, inspect the declaration, then use its SHA-256 with `a
 - Read roots are workspace-relative files or directories. The checkpoint covers the sorted JSON map of paths to contents (1 MiB, up to 1024 entries). Read and write roots must not overlap. Hidden components, links and names containing a colon or backslash are refused. Finding one of these in an input directory pauses the bot until you remove the offending entry and reconfirm.
 - Report, draft and propose modes replace `<write_paths[0]>/<id>.md` with nonempty UTF-8 text up to 256 KiB. Observe requires empty write paths and emits only a receipt. The runner cannot choose a destination.
 - A run reserves quota before invoking the adapter. Daily limits reset at UTC midnight. Exit 0 covers success and recorded skips, 1 covers refusal or failure, 2 indicates usage errors and 75 indicates lock contention.
-- Keep `.abot/state/` out of version control. It holds locks, confirmations, counters, checkpoints and JSON receipts under `runs/`. Only verified output followed by a saved receipt advances the checkpoint. A crash before checkpoint publication can replay the input.
+- Keep `.abot/state/` out of version control. It holds locks, confirmations, counters, checkpoints and JSON receipts under `runs/`. Only verified output followed by a saved receipt advances the checkpoint. A crash before the receipt is saved can replay the input.
 - Path checks assume a trusted local workspace and resolver. They do not provide OS isolation against concurrent filesystem mutation.
 
 # Offline agent runs
@@ -52,9 +52,10 @@ CLAUDECODE = "1"
 
 - If SIGKILL ends `abot run` during skill resolution or a host turn, a short-lived guard holds the lock while it signals the process group at roughly 1 ms intervals for up to about 50 ms. A concurrent run may exit 75. This cannot cover a host that leaves its group or a kill that also stops the guard.
 - Private input may remain in an owner-only `abot-` directory in system temporary storage outside the workspace. The next `run` or `enable` removes it before reading the declaration, even if the workspace moved or `TMPDIR` changed. If removal is refused, inspect `private_dir` in `.abot/state/<id>.json` locally. Verify the directory belongs to this user and bot, is not a link and has mode `0700`. Correct the entry or permissions before retrying. Keep the path private.
-- Once confirmed, the bot removes its staging files in state and the currently declared output directory. A lost chat or agent attempt gets an `interrupted` receipt at its original time. It counts once against quota and the pause limit. `run` then applies the usual limits. Explicit `enable` resets failures and resumes the bot.
+- Once confirmed, the bot removes its staging files in state and the currently declared output directory. A chat or agent attempt with no receipt gets an `interrupted` receipt at its original time. It counts once against quota and the pause limit. `run` then applies the usual limits. Explicit `enable` resets failures and resumes the bot.
 - If a signal ends a chat run during the HTTP request, the next `run` or `enable` removes the empty temporary home and records one `interrupted` failure for the reserved attempt.
-- A kill after the success receipt but before the checkpoint save can leave both receipts and replay the input. Recovery after power loss depends on the files that survived.
+- Even when cleanup fails, the bot saves the actual outcome and blocks further runs until cleanup succeeds. After cleanup and confirmation, recovery uses the existing receipt to restore the checkpoint and reset failures on success or count one failure, without adding a second receipt for that attempt.
+- Recovery after power loss depends on the files that survived.
 
 # Compare daily coverage offline
 

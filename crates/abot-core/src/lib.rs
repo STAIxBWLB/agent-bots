@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use storage::{Store, inputs, output, read_text};
+use storage::{RecordedOutcome, Store, inputs, output, read_text};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -322,21 +322,32 @@ impl Bot {
             return Ok(());
         };
         let d = &self.declaration;
+        let at = state.last_attempt.ok_or(Error::StateUnavailable)?;
+        let recorded = store.reserved_receipt(&d.id, at, path)?;
         store.discard_pending(&d.id, &d.access)?;
         // A path refusal must preserve the reservation and original count.
         let mut recovered = state.clone();
         recovered.private_dir = None;
-        recovered.failed(&d.limits);
-        let receipt = Receipt {
-            bot: &d.id,
-            at: state.last_attempt.ok_or(Error::StateUnavailable)?,
-            elapsed_ms: 0,
-            outcome: Outcome::Failed {
-                reason: Error::Interrupted,
-                paused: recovered.paused,
-            },
-        };
-        store.record(&receipt, Some(path))?;
+        match recorded {
+            Some(RecordedOutcome::Success { checkpoint, .. }) => {
+                recovered.checkpoint = Some(checkpoint);
+                recovered.failures = 0;
+            }
+            Some(RecordedOutcome::Failed { .. }) => recovered.failed(&d.limits),
+            None => {
+                recovered.failed(&d.limits);
+                let receipt = Receipt {
+                    bot: &d.id,
+                    at,
+                    elapsed_ms: 0,
+                    outcome: Outcome::Failed {
+                        reason: Error::Interrupted,
+                        paused: recovered.paused,
+                    },
+                };
+                store.record(&receipt, Some(path))?;
+            }
+        }
         store.save(&recovered)?;
         *state = recovered;
         Ok(())
@@ -402,21 +413,21 @@ impl Bot {
             state.paused = true;
             store.save(&state)?;
         }
-        // If recovery is needed it counts the reservation itself.
+        // Publish the real outcome even if cleanup needs another try. Keep
+        // the reservation and its original count until both steps succeed.
+        let cleanup = store.remove_private(id, &state);
+        let mut settled = state.clone();
+        settled.private_dir = None;
         if let Ok(bot) = prepared
             && attempt.is_err()
         {
-            state.failed(&bot.declaration.limits);
+            settled.failed(&bot.declaration.limits);
         }
-        // TempDir normally removed the home when attempt returned. If it
-        // couldn't, retain the reservation on disk for the next recovery.
-        store.remove_private(id, &state)?;
-        let reserved = state.private_dir.take().is_some();
         let outcome = match attempt {
             Ok(outcome) => outcome,
             Err(reason) => Outcome::Failed {
                 reason,
-                paused: state.paused,
+                paused: settled.paused,
             },
         };
         let receipt = Receipt {
@@ -425,18 +436,22 @@ impl Bot {
             elapsed_ms: start.elapsed().as_millis(),
             outcome,
         };
-        if let Err(error) = store.record(&receipt, None) {
-            state.paused |= error == Error::PathViolation;
-            store.save(&state)?;
+        if let Err(error) = store.record(&receipt, state.private_dir.as_deref()) {
+            if cleanup.is_err() {
+                return state.protect_pending(&store, Err(error));
+            }
+            settled.paused |= error == Error::PathViolation;
+            store.save(&settled)?;
             return Err(error);
         }
+        state.protect_pending(&store, cleanup)?;
         // A missing receipt must never cause a retry to skip an uncommitted input.
         if let Outcome::Success { checkpoint, .. } = &receipt.outcome {
-            state.checkpoint = Some(checkpoint.clone());
-            state.failures = 0;
+            settled.checkpoint = Some(checkpoint.clone());
+            settled.failures = 0;
         }
-        if reserved || matches!(receipt.outcome, Outcome::Failed { .. }) {
-            store.save(&state)?;
+        if state.private_dir.is_some() || matches!(receipt.outcome, Outcome::Failed { .. }) {
+            store.save(&settled)?;
         }
         Ok(receipt)
     }

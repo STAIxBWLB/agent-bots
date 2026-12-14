@@ -774,3 +774,242 @@ fn t2_path_violation_pauses_before_private_cleanup() {
     assert_eq!(f.state()["failures"], 0);
     assert_eq!(f.run(0)["status"], "success");
 }
+
+fn block_removal(f: &Fixture) -> PathBuf {
+    let blocked = f.home().join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("item"), "PRIVATE_MARKER").unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+    blocked
+}
+
+// Capture the exact reservation while the host is running. A kill immediately
+// after publication leaves this state and the receipt produced by the host.
+fn publish(f: &Fixture, block_cleanup: bool, code: i32) -> Value {
+    let mut active = f.start();
+    let reserved = f.state();
+    let blocked = block_cleanup.then(|| block_removal(f));
+    fs::write(f.root().join(BIN).join("go"), "").unwrap();
+    let out = active.wait();
+    active.gone(Instant::now());
+    let response = checked(out, code);
+    if let Some(blocked) = blocked {
+        assert_eq!(response["reason"], "cleanup_failed");
+        assert_eq!(f.run(1)["reason"], "cleanup_failed");
+        assert_eq!(f.state(), reserved);
+        fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    f.mode("retry");
+    reserved
+}
+
+fn recover_by_run(f: &Fixture, failed: bool, original: &Value) {
+    // The new invocation records its own skip, separate from the reservation.
+    let skip = f.run(0);
+    assert_eq!(skip["reason"], if failed { "paused" } else { "unchanged" });
+    let runs = f.receipts();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.contains(original));
+    assert!(runs.contains(&skip));
+    assert_eq!(f.state()["failures"], u32::from(failed));
+}
+
+fn check_settled(f: &Fixture, failed: bool, original: &Value) {
+    let state = f.state();
+    assert_eq!(state["attempts"], 1);
+    assert!(state.get("private_dir").is_none());
+    if failed {
+        assert_eq!(original["reason"], "agent_failed");
+        assert!(state["checkpoint"].is_null());
+    } else {
+        assert_eq!(original["status"], "success");
+        assert_eq!(state["checkpoint"], original["checkpoint"]);
+    }
+    assert_eq!(
+        fs::read_to_string(f.root().join(BIN).join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+fn is_root() -> bool {
+    Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .unwrap()
+        .stdout
+        == b"0\n"
+}
+
+fn cleanup_case(failed: bool) {
+    // Root can unlink files in a mode 0500 directory.
+    if is_root() {
+        return;
+    }
+    let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
+    let f = Fixture::new("claude", if failed { "fail" } else { "normal" }, &spec);
+    publish(&f, true, 1);
+    let before = f.receipts();
+    assert_eq!(before.len(), 1);
+    if !failed {
+        assert!(f.root().join("out/brief.md").is_file());
+    }
+    recover_by_run(&f, failed, &before[0]);
+    check_settled(&f, failed, &before[0]);
+}
+
+#[test]
+fn t19_ac1_cleanup_keeps_success() {
+    cleanup_case(false);
+}
+
+#[test]
+fn t19_ac2_cleanup_keeps_failure() {
+    cleanup_case(true);
+}
+
+fn after_publication(failed: bool, enable: bool) {
+    let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
+    let f = if failed {
+        Fixture::new("codex", "fail", &spec)
+    } else {
+        Fixture::new("codex", "normal", SPEC)
+    };
+    if !failed {
+        let mut state = f.state();
+        state["failures"] = json!(1);
+        fs::write(f.root().join(STATE), state.to_string()).unwrap();
+        let input = f.root().join("item");
+        fs::remove_file(&input).unwrap();
+        fs::create_dir(&input).unwrap();
+        for n in 0..120 {
+            fs::write(
+                input.join(format!("input-{n:03}-{}", "a".repeat(42))),
+                "synthetic",
+            )
+            .unwrap();
+        }
+    }
+    let reserved = publish(&f, false, i32::from(failed));
+    let before = f.receipts();
+    assert_eq!(before.len(), 1);
+    if !failed {
+        assert!(before[0].to_string().len() > 4096);
+    }
+    fs::write(f.root().join(STATE), reserved.to_string()).unwrap();
+    if enable {
+        f.enable(f.bot().fingerprint(), 0);
+        assert_eq!(f.receipts().len(), 1);
+        assert_eq!(f.receipts(), before);
+        assert_eq!(f.state()["failures"], 0);
+        assert_eq!(f.state()["paused"], false);
+    } else {
+        recover_by_run(&f, failed, &before[0]);
+    }
+    check_settled(&f, failed, &before[0]);
+    f.private_status();
+    if enable && !failed {
+        // A new confirmation must still clear the recovered checkpoint.
+        fs::write(f.root().join(STATE), reserved.to_string()).unwrap();
+        fs::write(f.root().join(DECL), SPEC.replace("Synthetic", "Changed")).unwrap();
+        f.enable(f.bot().fingerprint(), 0);
+        assert!(f.state()["checkpoint"].is_null());
+        assert_eq!(f.receipts(), before);
+    }
+}
+
+#[test]
+fn t19_ac3_run_settles_published_success() {
+    after_publication(false, false);
+}
+
+#[test]
+fn t19_ac3_run_settles_published_failure() {
+    after_publication(true, false);
+}
+
+#[test]
+fn t19_ac3_enable_settles_before_reset() {
+    after_publication(false, true);
+    after_publication(true, true);
+}
+
+#[test]
+fn t19_ac4_reject_mismatched_and_invalid_evidence_without_changes() {
+    let f = Fixture::new("claude", "retry", SPEC);
+    let mut state = f.state();
+    let home = f.1.path().join("abot-brief-0123456789abcdef");
+    state["private_dir"] = json!(home);
+    state["last_attempt"] = json!(123);
+    state["attempts"] = json!(1);
+    let saved = state.to_string();
+    fs::write(f.root().join(STATE), &saved).unwrap();
+    let key = abot_core::digest(home.as_os_str().as_encoded_bytes());
+    let file = f
+        .root()
+        .join(".abot/state/runs")
+        .join(format!("brief-123-{key}.json"));
+    let success = json!({
+        "bot":"brief","at":123,"elapsed_ms":1,"status":"success","items":["item"],
+        "checkpoint":abot_core::digest(b"input"),"artifact_sha256":null
+    });
+    let failed = json!({
+        "bot":"brief","at":123,"elapsed_ms":1,"status":"failed","reason":"agent_failed","paused":false
+    });
+    for (base, field, value) in [
+        (&success, "bot", json!("other")),
+        (&failed, "at", json!(124)),
+        (&success, "status", json!("skipped")),
+        (&success, "elapsed_ms", json!(-1)),
+        (&success, "checkpoint", json!("PRIVATE_MARKER")),
+        (&success, "artifact_sha256", json!("broken")),
+        (&success, "items", json!(["../bad"])),
+        (&success, "items", json!(["item", "item"])),
+        (&success, "paused", json!(true)),
+        (&failed, "reason", json!("unknown")),
+        (&failed, "reason", json!({"agent_failed":null})),
+        (&failed, "paused", json!(1)),
+        (&success, "items", json!(["a".repeat(3 * 1024 * 1024)])),
+    ] {
+        let mut invalid = base.clone();
+        invalid[field] = value;
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(f.run(1)["reason"], "state_unavailable", "{field}");
+        assert_eq!(
+            f.enable(f.bot().fingerprint(), 1)["reason"],
+            "state_unavailable",
+            "{field}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(f.root().join(STATE)).unwrap(), saved);
+    }
+    assert!(!f.root().join(BIN).join("launches").exists());
+}
+
+#[test]
+fn t19_ac5_receipt_path_violation_with_failed_cleanup_counts_once() {
+    if is_root() {
+        return;
+    }
+    let f = Fixture::new("claude", "fail", SPEC);
+    let mut active = f.start();
+    let mut reserved = f.state();
+    let blocked = block_removal(&f);
+    let staged = f.root().join(".abot/state/runs/.brief.receipt.tmp");
+    symlink("foreign", &staged).unwrap();
+    fs::write(f.root().join(BIN).join("go"), "").unwrap();
+    let out = active.wait();
+    active.gone(Instant::now());
+    fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(checked(out, 1)["reason"], "path_violation");
+    reserved["paused"] = json!(true);
+    assert_eq!(f.state(), reserved);
+    assert!(f.receipts().is_empty());
+    fs::remove_file(staged).unwrap();
+    assert_eq!(f.run(0)["reason"], "paused");
+    assert_eq!(f.state()["attempts"], 1);
+    assert_eq!(f.state()["failures"], 1);
+}
