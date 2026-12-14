@@ -3,6 +3,7 @@ use abot_core::{Error, Result};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use std::fs::File;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -32,8 +33,8 @@ pub fn install_interrupts() -> Result<()> {
     Ok(())
 }
 
-// No child or private home remains once the chat resolver returns. Preserve
-// normal termination during a blocking HTTP request instead of delaying it.
+// The resolver has exited. Allow prompt termination during blocking HTTP.
+// The next run or enable recovers the reservation and empty private home.
 pub(super) fn resume_default_for_chat() -> Result<()> {
     if let Some(flags) = INTERRUPTS.get() {
         flags.default_action.store(true, Ordering::SeqCst);
@@ -51,16 +52,90 @@ pub(super) fn check_interrupt() -> Result<()> {
     Ok(())
 }
 
-struct Group(Child);
+// Both helpers have a private stdin pipe. Rust creates the parent ends
+// close-on-exec, so a running host cannot keep the guard waiting after EOF.
+// The guard inherits a duplicate of the locked file description as stdout.
+// Bound retries even on systems where a zombie keeps the group visible.
+const GUARD: &str = r#"
+read _
+kill -KILL "-$0" 2>/dev/null || exit 0
+/bin/sleep 0.05 &
+timer=$!
+# Also cap elapsed sleep if this shell defers reaping the timer until wait.
+ticks=50
+while [ "$ticks" -gt 0 ] && /bin/sleep 0.001 && kill -0 "$timer" 2>/dev/null; do
+    kill -KILL "-$0" 2>/dev/null || break
+    ticks=$((ticks-1))
+done
+wait "$timer"
+"#;
 
-impl Drop for Group {
-    fn drop(&mut self) {
-        let _ = kill_process_group(Pid::from_child(&self.0), Signal::KILL);
-        let _ = self.0.wait();
+fn helper(script: &str) -> Command {
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .env_clear()
+        .args(["-c", script])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    shell
+}
+
+struct Group {
+    anchor: Child,
+    guard: Option<Child>,
+    child: Option<Child>,
+}
+
+impl Group {
+    fn start(lock: &File) -> Result<Self> {
+        let mut group = Group {
+            anchor: helper("read _").spawn().map_err(|_| Error::AgentFailed)?,
+            guard: None,
+            child: None,
+        };
+        let pgid = group.anchor.id();
+        group.guard = Some(
+            helper(GUARD)
+                .arg(pgid.to_string())
+                .stdout(lock.try_clone()?)
+                .spawn()
+                .map_err(|_| Error::AgentFailed)?,
+        );
+        Ok(group)
     }
 }
 
-pub(super) fn capture(command: &mut Command, deadline: Instant, limit: usize) -> Result<Vec<u8>> {
+impl Drop for Group {
+    fn drop(&mut self) {
+        // Keep the group leader waitable until the last signal. A single
+        // pass can miss a descendant in the middle of fork on macOS.
+        let group = Pid::from_child(&self.anchor);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while kill_process_group(group, Signal::KILL).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.wait();
+        }
+        if let Some(guard) = &mut self.guard {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        }
+        let _ = self.anchor.wait();
+    }
+}
+
+pub(super) fn capture(
+    command: &mut Command,
+    deadline: Instant,
+    limit: usize,
+    lock: &File,
+) -> Result<Vec<u8>> {
     let remaining = || {
         check_interrupt()?;
         deadline
@@ -68,16 +143,20 @@ pub(super) fn capture(command: &mut Command, deadline: Instant, limit: usize) ->
             .ok_or(Error::Timeout)
     };
     remaining()?;
-    let mut group = Group(
+    let mut group = Group::start(lock)?;
+    let pgid = group.anchor.id();
+    remaining()?;
+    let child = group.child.insert(
         command
-            .process_group(0)
+            .process_group(pgid as i32)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::AgentFailed)?,
     );
-    let mut pipe = group.0.stdout.take().ok_or(Error::AgentFailed)?;
+    let pid = Pid::from_child(child);
+    let mut pipe = child.stdout.take().ok_or(Error::AgentFailed)?;
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
     loop {
@@ -102,8 +181,7 @@ pub(super) fn capture(command: &mut Command, deadline: Instant, limit: usize) ->
         bytes.extend_from_slice(&chunk[..n]);
     }
 
-    // Keep the leader waitable so its process group ID cannot be reused before cleanup.
-    let pid = Pid::from_child(&group.0);
+    // Wait for exit without reaping the child before group cleanup.
     let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
     loop {
         let left = remaining()?;
@@ -113,5 +191,26 @@ pub(super) fn capture(command: &mut Command, deadline: Instant, limit: usize) ->
             Err(rustix::io::Errno::INTR) => continue,
             _ => return Err(Error::AgentFailed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_holds_lock_when_parent_descriptor_closes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let lock = File::open(file.path()).unwrap();
+        lock.try_lock().unwrap();
+        let group = Group::start(&lock).unwrap();
+        // Close the parent's copy while keeping the guard's stdin open.
+        drop(lock);
+        assert!(matches!(
+            file.as_file().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(group);
+        file.as_file().try_lock().unwrap();
     }
 }

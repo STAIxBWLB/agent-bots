@@ -29,9 +29,12 @@ fn next_step(error: Error) -> &'static str {
             "Check the run kind and matching profile in the suite abot/config.toml."
         }
         Error::Busy => "Retry after the current run finishes.",
+        Error::CleanupFailed => {
+            "Check permissions on the directory named by private_dir in .abot/state/<id>.json before retrying."
+        }
         Error::StateUnavailable => "Check workspace access and the integrity of .abot/state.",
         Error::PathViolation => {
-            "Check for links and overlapping or hidden paths before reconfirming."
+            "Check for links, overlapping or hidden paths, and any private_dir entry in .abot/state/<id>.json before reconfirming."
         }
         Error::InvalidInput => "Check the input files for valid UTF-8 and the input size limit.",
         Error::InvalidOffset => "Use +HH:MM or -HH:MM with hours 00 to 23 and minutes 00 to 59.",
@@ -56,7 +59,7 @@ fn execute(args: &[&str]) -> Result<u8> {
             println!("{}", json!({"fingerprint": bot.fingerprint()}));
         }
         ["enable", id, "--confirm", confirm] => {
-            Bot::load(&root, id)?.enable(confirm)?;
+            Bot::enable_at(&root, id, confirm)?;
             println!("{}", json!({"enabled": true}));
         }
         ["compare", id, "--reference", file, "--utc-offset", offset] => {

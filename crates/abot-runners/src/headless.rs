@@ -67,24 +67,24 @@ impl Profile {
             return Err(Error::InvalidProfile);
         }
         let deadline = start + request.timeout;
-        let skill = super::resolve(request.skill, deadline, Some((key, value)))?;
-        let home = tempfile::tempdir()?;
+        let skill = super::resolve(request.skill, deadline, Some((key, value)), request.lock)?;
+        let home = request.private_dir;
         let config = json!({"mcp_tools": agent.tools, "allow_cmds": agent.commands});
-        fs::write(home.path().join("host.json"), config.to_string())?;
+        fs::write(home.join("host.json"), config.to_string())?;
         let input = json!({"skill":skill,"task":request.task,"input":request.input});
-        fs::write(home.path().join("input.json"), input.to_string())?;
+        fs::write(home.join("input.json"), input.to_string())?;
 
         for turn in 1..=agent.max_turns {
             let mut command = Command::new(&executable);
             command
                 .env_clear()
                 .env(key, value)
-                .env("HOME", home.path())
-                .env("TMPDIR", home.path())
-                .current_dir(home.path())
+                .env("HOME", home)
+                .env("TMPDIR", home)
+                .current_dir(home)
                 .args([config_arg, "host.json", "--input", "input.json", "--turn"])
                 .arg(turn.to_string());
-            let bytes = super::process::capture(&mut command, deadline, MAX_INPUT)?;
+            let bytes = super::process::capture(&mut command, deadline, MAX_INPUT, request.lock)?;
             match serde_json::from_slice(&bytes).map_err(|_| Error::InvalidOutput)? {
                 Turn::Done { text } => return Ok(text),
                 Turn::Continue => (),

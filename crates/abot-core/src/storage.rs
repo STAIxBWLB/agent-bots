@@ -2,9 +2,9 @@ use super::{Error, MAX_INPUT, Receipt, Result, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use tempfile::NamedTempFile;
+use tempfile::{Builder, NamedTempFile, TempDir};
 
 pub(super) fn validate_relative(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::PathViolation)?;
@@ -157,11 +157,33 @@ pub(super) fn output(root: &Path, access: &super::Access, id: &str) -> Result<Op
     Ok(Some(path))
 }
 
-pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(path.parent().ok_or(Error::PathViolation)?)?;
+// The caller holds this bot's lock. Never truncate an existing file or follow
+// a link at a staging name, even when cleaning up after an interrupted write.
+fn discard(dir: &Path, name: &str) -> Result<()> {
+    let path = checked(dir, Path::new(name))?;
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<NamedTempFile> {
+    discard(dir, name)?;
+    let mut tmp = Builder::new().prefix(name).rand_bytes(0).tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|_| Error::StateUnavailable)?;
+    Ok(tmp)
+}
+
+pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().ok_or(Error::PathViolation)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Error::PathViolation)?;
+    stage(dir, &format!(".{name}.tmp"), bytes)?
+        .persist(path)
+        .map_err(|_| Error::StateUnavailable)?;
     Ok(())
 }
 
@@ -192,19 +214,87 @@ impl Store {
         })?;
         let lock = BotLock(lock);
         let state = checked(&dir, Path::new(&format!("{id}.json")))?;
-        let data = match File::open(&state) {
+        let mut data = match File::open(&state) {
             Ok(file) => serde_json::from_reader(file).map_err(|_| Error::StateUnavailable)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok((
-            Self {
-                _lock: lock,
-                state,
-                root: root.to_owned(),
-            },
-            data,
-        ))
+        let store = Self {
+            _lock: lock,
+            state,
+            root: root.to_owned(),
+        };
+        data.protect_pending(&store, store.remove_private(id, &data))?;
+        Ok((store, data))
+    }
+
+    pub fn lock_handle(&self) -> &File {
+        &self._lock.0
+    }
+
+    pub fn private_dir(&self, id: &str) -> Result<TempDir> {
+        let mut dir = std::env::temp_dir().canonicalize()?;
+        // A caller may set TMPDIR to the project itself. Keep host settings
+        // and private input out of the workspace even in that case.
+        if dir.starts_with(&self.root) {
+            dir = Path::new("/tmp").canonicalize()?;
+            if dir.starts_with(&self.root) {
+                return Err(Error::PathViolation);
+            }
+        }
+        Ok(Builder::new()
+            .prefix(&format!("abot-{id}-"))
+            .rand_bytes(16)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)?)
+    }
+
+    // A scheduled run and its recovery can have different temp roots.
+    // Validate the recorded directory itself, never a link or a relative path.
+    pub fn remove_private(&self, id: &str, state: &State) -> Result<()> {
+        let Some(path) = &state.private_dir else {
+            return Ok(());
+        };
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(Error::PathViolation)?;
+        let valid = name
+            .strip_prefix(&format!("abot-{id}-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        if !valid || !path.is_absolute() {
+            return Err(Error::PathViolation);
+        }
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() && m.mode() & 0o077 == 0 => {
+                // The owner of a freshly created anonymous file is our effective
+                // user, even when another user created the workspace or lock.
+                let state_dir = checked(&self.root, Path::new(".abot/state"))?;
+                let uid = tempfile::tempfile_in(state_dir)?.metadata()?.uid();
+                if m.uid() != uid || path.canonicalize()?.as_os_str() != path.as_os_str() {
+                    return Err(Error::PathViolation);
+                }
+                fs::remove_dir_all(path).map_err(|_| Error::CleanupFailed)
+            }
+            Ok(_) => Err(Error::PathViolation),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(Error::CleanupFailed),
+        }
+    }
+
+    pub fn discard_pending(&self, id: &str, access: &super::Access) -> Result<()> {
+        let dir = checked(&self.root, Path::new(".abot/state"))?;
+        discard(&dir, &format!(".{id}.json.tmp"))?;
+        discard(&self.runs()?, &format!(".{id}.receipt.tmp"))?;
+        if let Some(file) = output(&self.root, access, id)? {
+            discard(
+                file.parent().ok_or(Error::PathViolation)?,
+                &format!(".{id}.md.tmp"),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn runs(&self) -> Result<PathBuf> {
@@ -217,24 +307,43 @@ impl Store {
             .strip_prefix(&self.root)
             .map_err(|_| Error::PathViolation)?;
         checked(&self.root, state_path)?;
-        atomic(
-            &self.state,
-            &serde_json::to_vec(state).map_err(|_| Error::StateUnavailable)?,
-        )
+        let bytes = serde_json::to_vec(state).map_err(|_| Error::StateUnavailable)?;
+        // Keep every state readable by the bounded status projection.
+        if bytes.len() > 4096 {
+            return Err(Error::StateUnavailable);
+        }
+        atomic(&self.state, &bytes)
     }
 
-    pub fn record(&self, receipt: &Receipt<'_>) -> Result<()> {
+    pub fn record(&self, receipt: &Receipt<'_>, recovery: Option<&Path>) -> Result<()> {
         let dir = self.runs()?;
-        let mut tmp = NamedTempFile::new_in(&dir)?;
-        let suffix = tmp
-            .path()
-            .file_name()
-            .ok_or(Error::StateUnavailable)?
-            .to_string_lossy();
+        let bytes = serde_json::to_vec(receipt).map_err(|_| Error::StateUnavailable)?;
+        let tmp = stage(&dir, &format!(".{}.receipt.tmp", receipt.bot), &bytes)?;
+        // Replaying an interrupted recovery must address the same receipt.
+        // Ordinary receipts keep their staging inode across publication.
+        let suffix = match recovery {
+            Some(path) => super::digest(path.as_os_str().as_encoded_bytes()),
+            None => tmp.as_file().metadata()?.ino().to_string(),
+        };
         let name = format!("{}-{}-{suffix}.json", receipt.bot, receipt.at);
-        serde_json::to_writer(&mut tmp, receipt).map_err(|_| Error::StateUnavailable)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(dir.join(name))
+        let target = checked(&dir, Path::new(&name))?;
+        if recovery.is_some() && target.try_exists()? {
+            // The reservation selects this receipt. A later confirmation can
+            // change the pause limit, but cannot change the recorded decision.
+            let saved: serde_json::Value = serde_json::from_str(&read_text(&target, 4096)?)
+                .map_err(|_| Error::StateUnavailable)?;
+            let mut expected = serde_json::json!(receipt);
+            if !saved["paused"].is_boolean() {
+                return Err(Error::StateUnavailable);
+            }
+            expected["paused"] = saved["paused"].clone();
+            return if saved == expected {
+                Ok(())
+            } else {
+                Err(Error::StateUnavailable)
+            };
+        }
+        tmp.persist_noclobber(target)
             .map_err(|_| Error::StateUnavailable)?;
         Ok(())
     }

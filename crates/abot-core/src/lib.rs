@@ -25,6 +25,7 @@ pub enum Error {
     InvalidProfile,
     Busy,
     StateUnavailable,
+    CleanupFailed,
     PathViolation,
     InvalidInput,
     InvalidOffset,
@@ -173,6 +174,8 @@ pub struct Agent<'a> {
 
 pub struct Request<'a> {
     pub agent: Option<Agent<'a>>,
+    pub lock: &'a std::fs::File,
+    pub private_dir: &'a Path,
     pub kind: &'a str,
     pub pii: bool,
     pub skill: &'a str,
@@ -187,7 +190,7 @@ pub trait Runner {
     fn complete(&self, request: Request<'_>) -> Result<String>;
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct State {
     confirmed: String,
     paused: bool,
@@ -195,9 +198,24 @@ struct State {
     last_attempt: Option<u64>,
     attempts: u32,
     checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_dir: Option<PathBuf>,
 }
 
 impl State {
+    fn protect_pending<T>(&mut self, store: &Store, result: Result<T>) -> Result<T> {
+        if self.private_dir.is_some() && matches!(result, Err(Error::PathViolation)) {
+            self.paused = true;
+            store.save(self)?;
+        }
+        result
+    }
+
+    fn failed(&mut self, limits: &Limits) {
+        self.failures = self.failures.saturating_add(1);
+        self.paused |= self.failures >= limits.pause_after_failures;
+    }
+
     fn skip(&self, now: u64, limits: &Limits) -> Option<&'static str> {
         if self.paused {
             return Some("paused");
@@ -282,9 +300,71 @@ impl Bot {
         Ok(())
     }
 
+    fn prepare(
+        root: &Path,
+        id: &str,
+        store: &Store,
+        state: &mut State,
+        confirm: Option<&str>,
+    ) -> Result<Self> {
+        let result = Self::load(root, id).and_then(|bot| {
+            if bot.fingerprint != confirm.unwrap_or(&state.confirmed) {
+                return Err(Error::ConfirmationRequired);
+            }
+            bot.recover(store, state)?;
+            Ok(bot)
+        });
+        state.protect_pending(store, result)
+    }
+
+    fn recover(&self, store: &Store, state: &mut State) -> Result<()> {
+        let Some(path) = &state.private_dir else {
+            return Ok(());
+        };
+        let d = &self.declaration;
+        store.discard_pending(&d.id, &d.access)?;
+        // A path refusal must preserve the reservation and original count.
+        let mut recovered = state.clone();
+        recovered.private_dir = None;
+        recovered.failed(&d.limits);
+        let receipt = Receipt {
+            bot: &d.id,
+            at: state.last_attempt.ok_or(Error::StateUnavailable)?,
+            elapsed_ms: 0,
+            outcome: Outcome::Failed {
+                reason: Error::Interrupted,
+                paused: recovered.paused,
+            },
+        };
+        store.record(&receipt, Some(path))?;
+        store.save(&recovered)?;
+        *state = recovered;
+        Ok(())
+    }
+
     pub fn enable(&self, confirm: &str) -> Result<()> {
-        let (store, mut state) = Store::lock(&self.root, &self.declaration.id)?;
-        self.verify(confirm)?;
+        Self::enable_checked(
+            &self.root,
+            &self.declaration.id,
+            confirm,
+            Some(&self.fingerprint),
+        )
+    }
+
+    pub fn enable_at(root: &Path, id: &str, confirm: &str) -> Result<()> {
+        Self::enable_checked(root, id, confirm, None)
+    }
+
+    fn enable_checked(root: &Path, id: &str, confirm: &str, loaded: Option<&str>) -> Result<()> {
+        if !identifier(id) {
+            return Err(Error::InvalidDeclaration);
+        }
+        let root = root.canonicalize()?;
+        let (store, mut state) = Store::lock(&root, id)?;
+        if loaded.is_some_and(|prior| prior != confirm) {
+            return Err(Error::ConfirmationRequired);
+        }
+        Self::prepare(&root, id, &store, &mut state, Some(confirm))?;
         store.runs()?;
         if state.confirmed != confirm {
             state.checkpoint = None;
@@ -308,33 +388,36 @@ impl Bot {
         // Lock the trusted state first so a bad declaration path can still pause the bot.
         let root = root.canonicalize()?;
         let (store, mut state) = Store::lock(&root, id)?;
-        let attempt = match Self::load(&root, id) {
-            Ok(bot) => {
-                if state.confirmed != bot.fingerprint {
-                    return Err(Error::ConfirmationRequired);
-                }
-                let result = store
-                    .runs()
-                    .and_then(|_| bot.attempt(&store, &mut state, now, runner));
-                if result.is_err() {
-                    state.failures = state.failures.saturating_add(1);
-                    state.paused |= state.failures >= bot.declaration.limits.pause_after_failures;
-                }
-                result
-            }
-            Err(Error::PathViolation) => Err(Error::PathViolation),
-            Err(error) => return Err(error),
+        let prepared = Self::prepare(&root, id, &store, &mut state, None);
+        let attempt = match &prepared {
+            Ok(bot) => store
+                .runs()
+                .and_then(|_| bot.attempt(&store, &mut state, now, runner)),
+            Err(Error::PathViolation) if state.private_dir.is_none() => Err(Error::PathViolation),
+            Err(error) => return Err(*error),
         };
+        // A cleanup failure or a kill during receipt publication must not
+        // let a path violation bypass reconfirmation.
+        if matches!(attempt, Err(Error::PathViolation)) {
+            state.paused = true;
+            store.save(&state)?;
+        }
+        // If recovery is needed it counts the reservation itself.
+        if let Ok(bot) = prepared
+            && attempt.is_err()
+        {
+            state.failed(&bot.declaration.limits);
+        }
+        // TempDir normally removed the home when attempt returned. If it
+        // couldn't, retain the reservation on disk for the next recovery.
+        store.remove_private(id, &state)?;
+        let reserved = state.private_dir.take().is_some();
         let outcome = match attempt {
             Ok(outcome) => outcome,
-            Err(reason) => {
-                state.paused |= reason == Error::PathViolation;
-                store.save(&state)?;
-                Outcome::Failed {
-                    reason,
-                    paused: state.paused,
-                }
-            }
+            Err(reason) => Outcome::Failed {
+                reason,
+                paused: state.paused,
+            },
         };
         let receipt = Receipt {
             bot: id,
@@ -342,17 +425,17 @@ impl Bot {
             elapsed_ms: start.elapsed().as_millis(),
             outcome,
         };
-        if let Err(error) = store.record(&receipt) {
-            if error == Error::PathViolation && !state.paused {
-                state.paused = true;
-                store.save(&state)?;
-            }
+        if let Err(error) = store.record(&receipt, None) {
+            state.paused |= error == Error::PathViolation;
+            store.save(&state)?;
             return Err(error);
         }
         // A missing receipt must never cause a retry to skip an uncommitted input.
         if let Outcome::Success { checkpoint, .. } = &receipt.outcome {
             state.checkpoint = Some(checkpoint.clone());
             state.failures = 0;
+        }
+        if reserved || matches!(receipt.outcome, Outcome::Failed { .. }) {
             store.save(&state)?;
         }
         Ok(receipt)
@@ -383,6 +466,7 @@ impl Bot {
                 reason: "unchanged",
             });
         }
+        let home = store.private_dir(&d.id)?;
         // Reserve an attempt before crossing the runner boundary, including on timeout.
         if state
             .last_attempt
@@ -392,10 +476,13 @@ impl Bot {
         }
         state.attempts = state.attempts.saturating_add(1);
         state.last_attempt = Some(now);
+        state.private_dir = Some(home.path().to_owned());
         store.save(state)?;
         let timeout = Duration::from_secs(d.limits.timeout_sec.into());
         let start = Instant::now();
         let result = runner.complete(Request {
+            lock: store.lock_handle(),
+            private_dir: home.path(),
             agent: (d.run.runner == "agent").then_some(Agent {
                 max_turns: d.limits.max_turns,
                 tools: &d.access.mcp_tools,

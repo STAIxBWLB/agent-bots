@@ -77,7 +77,12 @@ struct Resolved {
     skill_md: PathBuf,
 }
 
-fn resolve(name: &str, deadline: Instant, marker: Option<(&str, &str)>) -> Result<String> {
+fn resolve(
+    name: &str,
+    deadline: Instant,
+    marker: Option<(&str, &str)>,
+    lock: &File,
+) -> Result<String> {
     let mut command = Command::new("askill");
     command.args(["resolve", name, "--json"]);
     if let Some((key, value)) = marker {
@@ -88,10 +93,11 @@ fn resolve(name: &str, deadline: Instant, marker: Option<(&str, &str)>) -> Resul
             }
         }
     }
-    let stdout = process::capture(&mut command, deadline, 64 * 1024).map_err(|e| match e {
-        Error::Timeout | Error::Interrupted => e,
-        _ => Error::SkillUnavailable,
-    })?;
+    let stdout =
+        process::capture(&mut command, deadline, 64 * 1024, lock).map_err(|e| match e {
+            Error::Timeout | Error::Interrupted => e,
+            _ => Error::SkillUnavailable,
+        })?;
     let skill: Resolved = serde_json::from_slice(&stdout).map_err(|_| Error::SkillUnavailable)?;
     if !skill.skill_md.is_absolute() {
         return Err(Error::SkillUnavailable);
@@ -143,7 +149,7 @@ impl Runner for OfflineRunner {
             return result;
         }
         let profile = config.chat(request.kind, request.pii)?;
-        let skill = resolve(request.skill, start + request.timeout, None)?;
+        let skill = resolve(request.skill, start + request.timeout, None, request.lock)?;
         process::resume_default_for_chat()?;
         let client = Client::builder()
             .no_proxy()
