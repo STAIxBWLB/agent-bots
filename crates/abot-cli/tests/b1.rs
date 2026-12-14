@@ -343,7 +343,12 @@ fn t2_competing_process_exits_75() {
     assert_eq!(f.cli(&["run", "brief"], 75)["reason"], "busy");
     let receipt = finish(running, answer("RESPONSE_MARKER"), 0);
     assert_eq!(receipt["artifact_sha256"], digest(b"RESPONSE_MARKER"));
-    assert_eq!(f.receipts(), [receipt]);
+    let mut saved = f.receipts();
+    assert_eq!(
+        saved[0].as_object_mut().unwrap().remove("items"),
+        Some(json!(["inputs/item.txt"]))
+    );
+    assert_eq!(saved, [receipt]);
     assert_eq!(f.cli(&["run", "brief"], 0)["reason"], "unchanged");
     f.no_request();
 }
