@@ -29,6 +29,9 @@ fn next_step(error: Error) -> &'static str {
             "Check the run kind and matching profile in the suite abot/config.toml."
         }
         Error::Busy => "Retry after the current run finishes.",
+        Error::CleanupFailed => {
+            "Check permissions on the bot's private directory under .abot/state before retrying."
+        }
         Error::StateUnavailable => "Check workspace access and the integrity of .abot/state.",
         Error::PathViolation => {
             "Check for links and overlapping or hidden paths before reconfirming."
@@ -56,7 +59,7 @@ fn execute(args: &[&str]) -> Result<u8> {
             println!("{}", json!({"fingerprint": bot.fingerprint()}));
         }
         ["enable", id, "--confirm", confirm] => {
-            Bot::load(&root, id)?.enable(confirm)?;
+            Bot::enable_at(&root, id, confirm)?;
             println!("{}", json!({"enabled": true}));
         }
         ["compare", id, "--reference", file, "--utc-offset", offset] => {

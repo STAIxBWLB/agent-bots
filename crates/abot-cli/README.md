@@ -45,8 +45,15 @@ CLAUDECODE = "1"
 - To exercise Codex, use `host = "codex"` and replace the attribution entry with `CODEX_THREAD_ID = "fixture-b2"`. Supply exactly one matching native marker. B2 accepts any nonempty thread identifier without whitespace, including non-ASCII ones, matching the ahub identity check. For private input the selected profile must be on premises.
 - The only host paths are `abot/fixtures/fake-claude` and `abot/fixtures/fake-codex` under the suite home. Each run gets a fresh temporary working directory and home. The parent supplies the host configuration via `--settings` or `--config`, synthetic input via `--input`, and a one-based turn number via `--turn`.
 - Each process returns one JSON object, either `{"status":"continue"}` to request a new turn or `{"status":"done","text":"..."}` to finish. The parent limits process launches to `max_turns` and applies one deadline across skill resolution and all turns. The core verifies and publishes the artifact with the same policy as chat.
-- During skill resolution or a headless turn, SIGINT, SIGTERM and SIGHUP stop the child process group. The CLI removes temporary host files, records an interrupted attempt and exits 1. Check bot status before retrying. `abot run` handles these signals even if it inherits them as ignored, so `nohup` does not protect a run from SIGHUP. SIGKILL cannot be caught and may leave a child process or temporary input behind.
+- During skill resolution or a headless turn, SIGINT, SIGTERM and SIGHUP stop the child process group. The CLI removes temporary host files, records an interrupted attempt and exits 1. Check bot status before retrying. `abot run` handles these signals even if it inherits them as ignored, so `nohup` does not protect a run from SIGHUP.
 - A clock rollback cannot replenish the daily quota. Only a later UTC day starts a new allowance.
+
+# Recovery after a forced kill
+
+- If SIGKILL ends `abot run` during skill resolution or a host turn, a short-lived guard holds the lock while it repeatedly stops the process group. A concurrent run may exit 75. This cannot cover a host that leaves its group or a kill that also stops the guard.
+- Private input may remain in an owner-only `abot-` directory under `.abot/state/`. The next `run` or `enable` for that bot removes it before reading the declaration. If removal fails, check the directory permissions before retrying.
+- Once confirmed, the bot removes its staging files in state and the currently declared output directory. A lost chat or agent attempt gets an `interrupted` receipt at its original time. It counts once against quota and the pause limit. `run` then applies the usual limits. Explicit `enable` resets failures and resumes the bot.
+- A kill after the success receipt but before the checkpoint save can leave both receipts and replay the input. Recovery after power loss depends on the files that survived.
 
 # Compare daily coverage offline
 
