@@ -49,9 +49,22 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 fn dispatch(root: &Path, message: Value) -> Option<Value> {
-    let id = message.get("id")?;
-    if message["jsonrpc"] != "2.0" || !(id.is_string() || id.is_number()) {
-        return Some(error(&Value::Null, -32600, "Invalid request"));
+    let invalid = || Some(error(&Value::Null, -32600, "Invalid request"));
+    let Some(object) = message.as_object() else {
+        return invalid();
+    };
+    if object.get("jsonrpc") != Some(&json!("2.0"))
+        || !object.get("method").is_some_and(Value::is_string)
+        || object
+            .get("params")
+            .is_some_and(|p| !(p.is_object() || p.is_array()))
+    {
+        return invalid();
+    }
+    // A well-formed message without an id is a notification: never reply.
+    let id = object.get("id")?;
+    if !(id.is_string() || id.is_number()) {
+        return invalid();
     }
     let params = &message["params"];
     let result = match message["method"].as_str() {

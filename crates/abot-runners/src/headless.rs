@@ -37,7 +37,7 @@ impl Profile {
             Host::Codex => {
                 key == "CODEX_THREAD_ID"
                     && !value.is_empty()
-                    && value.bytes().all(|b| b.is_ascii_graphic())
+                    && !value.chars().any(|c| c.is_whitespace() || c == '\u{feff}')
             }
         };
         if !valid || self.attribution.len() != 1 {

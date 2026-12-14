@@ -47,7 +47,7 @@ struct Fixture(TempDir);
 
 fn clean(bytes: &[u8]) {
     let data = String::from_utf8_lossy(bytes);
-    assert!(!data.contains("MARKER") && !data.contains("fixture-b2"));
+    assert!(!data.contains("MARKER") && !data.contains("fixture-b2") && !data.contains("스레드"));
 }
 
 fn checked(out: Output, code: i32) -> Vec<u8> {
@@ -76,7 +76,7 @@ impl Fixture {
 echo called >> resolver-calls
 test -z "${AGENTHUB_PEER_ID-}${TEST_SECRET-}" || exit 1
 case "${CLAUDECODE-}:${CODEX_THREAD_ID-}" in
-  1:|:fixture-b2) ;;
+  1:|:fixture-b2|:스레드-b2) ;;
   *) exit 1 ;;
 esac
 printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
@@ -413,4 +413,115 @@ fn t1_agent_path_violation_pauses_without_starting_host() {
     assert_eq!(f.run(0)["reason"], "paused");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     f.launches(0);
+}
+
+fn raw_mcp(f: &Fixture, lines: &[&str]) -> Vec<Value> {
+    let mut child = f
+        .command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for line in lines {
+        writeln!(stdin, "{line}").unwrap();
+    }
+    drop(stdin);
+    let data = checked(child.wait_with_output().unwrap(), 0);
+    serde_json::Deserializer::from_slice(&data)
+        .into_iter::<Value>()
+        .map(|v| v.unwrap())
+        .collect()
+}
+
+#[test]
+fn t8_ac1_invalid_requests_without_id_are_rejected_notifications_stay_silent() {
+    let f = Fixture::new();
+    f.profile("codex", HOSTS[1].1, true, "success");
+    let invalid = [
+        "{}",
+        "[]",
+        "42",
+        "\"MARKER\"",
+        "null",
+        r#"{"jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"2.0","method":7}"#,
+        r#"{"jsonrpc":"2.0","method":null}"#,
+        r#"{"jsonrpc":"1.0","method":"notifications/initialized"}"#,
+        r#"{"method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":7}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":"x"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":null}"#,
+    ];
+    let mut lines = vec![r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#];
+    for bad in invalid {
+        lines.push(bad);
+        lines.push(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        lines.push(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        );
+    }
+    lines.push(r#"{"jsonrpc":"2.0","id":"after","method":"ping"}"#);
+    let replies = raw_mcp(&f, &lines);
+    assert_eq!(replies.len(), invalid.len() + 2, "{replies:?}");
+    assert_eq!(replies[0], json!({"jsonrpc":"2.0","id":1,"result":{}}));
+    for reply in &replies[1..=invalid.len()] {
+        assert_eq!(
+            reply,
+            &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}})
+        );
+    }
+    assert_eq!(
+        replies[invalid.len() + 1],
+        json!({"jsonrpc":"2.0","id":"after","result":{}})
+    );
+    // Existing parse and size checks are preserved, and serving continues.
+    let big = format!(
+        r#"{{"jsonrpc":"2.0","method":"ping","pad":"{}"}}"#,
+        "x".repeat(70_000)
+    );
+    let replies = raw_mcp(
+        &f,
+        &[
+            "{not json",
+            &big,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        ],
+    );
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["error"]["code"], -32600);
+    assert_eq!(replies[1]["id"], Value::Null);
+    assert_eq!(replies[2], json!({"jsonrpc":"2.0","id":2,"result":{}}));
+}
+
+#[test]
+fn t8_ac2_codex_marker_matches_host_contract_without_leaking() {
+    let f = Fixture::new();
+    f.profile("codex", "CODEX_THREAD_ID = '스레드-b2'", true, "success");
+    f.enable();
+    let receipt = f.run(0);
+    assert_eq!(receipt["status"], "success");
+    for entry in fs::read_dir(f.root().join(".abot/state/runs")).unwrap() {
+        clean(&fs::read(entry.unwrap().path()).unwrap());
+    }
+    f.launches(2);
+    for (host, _) in HOSTS {
+        for bad in [
+            "CODEX_THREAD_ID = ''",
+            "CODEX_THREAD_ID = '스레드 b2'",
+            "CODEX_THREAD_ID = '스레드\u{3000}b2'",
+            "CODEX_THREAD_ID = '스레드\tb2'",
+            "CODEX_THREAD_ID = '스레드\u{feff}b2'",
+            "CLAUDECODE = '1'\nCODEX_THREAD_ID = '스레드-b2'",
+            "CLAUDECODE = '스레드'",
+        ] {
+            let f = Fixture::new();
+            f.profile(host, bad, true, "success");
+            f.enable();
+            assert_eq!(f.run(1)["reason"], "attribution_required", "{host} {bad}");
+            f.launches(0);
+        }
+    }
 }
