@@ -199,6 +199,10 @@ fn t1_both_hosts_share_receipts_and_cleanup() {
             f.enable();
             let start = Instant::now();
             let receipt = f.run(code);
+            assert!(
+                receipt.get("status").is_some(),
+                "mode={mode} host={host} {receipt}"
+            );
             assert!(start.elapsed() < Duration::from_secs(8));
             let names = receipt
                 .as_object()
@@ -207,7 +211,7 @@ fn t1_both_hosts_share_receipts_and_cleanup() {
                 .cloned()
                 .collect::<Vec<_>>();
             if let Some(prior) = schema.replace(names.clone()) {
-                assert_eq!(names, prior);
+                assert_eq!(names, prior, "mode={mode} host={host} {receipt}");
             }
             let file = fs::read_dir(f.root().join(".abot/state/runs"))
                 .unwrap()
