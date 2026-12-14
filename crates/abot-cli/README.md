@@ -50,8 +50,8 @@ CLAUDECODE = "1"
 
 # Recovery after a forced kill
 
-- If SIGKILL ends `abot run` during skill resolution or a host turn, a short-lived guard holds the lock while it repeatedly stops the process group. A concurrent run may exit 75. This cannot cover a host that leaves its group or a kill that also stops the guard.
-- Private input may remain in an owner-only `abot-` directory under `.abot/state/`. The next `run` or `enable` for that bot removes it before reading the declaration. If removal fails, check the directory permissions before retrying.
+- If SIGKILL ends `abot run` during skill resolution or a host turn, a short-lived guard holds the lock while it signals the process group at roughly 1 ms intervals for up to about 50 ms. A concurrent run may exit 75. This cannot cover a host that leaves its group or a kill that also stops the guard.
+- Private input may remain in an owner-only `abot-` directory in system temporary storage outside the workspace. The next `run` or `enable` removes it before reading the declaration, even if the workspace moved or `TMPDIR` changed. If removal is refused, inspect `private_dir` in `.abot/state/<id>.json` locally. Verify the directory belongs to this user and bot, is not a link and has mode `0700`. Correct the entry or permissions before retrying. Keep the path private.
 - Once confirmed, the bot removes its staging files in state and the currently declared output directory. A lost chat or agent attempt gets an `interrupted` receipt at its original time. It counts once against quota and the pause limit. `run` then applies the usual limits. Explicit `enable` resets failures and resumes the bot.
 - A kill after the success receipt but before the checkpoint save can leave both receipts and replay the input. Recovery after power loss depends on the files that survived.
 

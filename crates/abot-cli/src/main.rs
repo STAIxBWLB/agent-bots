@@ -30,11 +30,11 @@ fn next_step(error: Error) -> &'static str {
         }
         Error::Busy => "Retry after the current run finishes.",
         Error::CleanupFailed => {
-            "Check permissions on the bot's private directory under .abot/state before retrying."
+            "Check permissions on the directory named by private_dir in .abot/state/<id>.json before retrying."
         }
         Error::StateUnavailable => "Check workspace access and the integrity of .abot/state.",
         Error::PathViolation => {
-            "Check for links and overlapping or hidden paths before reconfirming."
+            "Check for links, overlapping or hidden paths, and any private_dir entry in .abot/state/<id>.json before reconfirming."
         }
         Error::InvalidInput => "Check the input files for valid UTF-8 and the input size limit.",
         Error::InvalidOffset => "Use +HH:MM or -HH:MM with hours 00 to 23 and minutes 00 to 59.",

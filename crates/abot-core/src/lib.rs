@@ -190,7 +190,7 @@ pub trait Runner {
     fn complete(&self, request: Request<'_>) -> Result<String>;
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct State {
     confirmed: String,
     paused: bool,
@@ -203,6 +203,14 @@ struct State {
 }
 
 impl State {
+    fn protect_pending<T>(&mut self, store: &Store, result: Result<T>) -> Result<T> {
+        if self.private_dir.is_some() && matches!(result, Err(Error::PathViolation)) {
+            self.paused = true;
+            store.save(self)?;
+        }
+        result
+    }
+
     fn failed(&mut self, limits: &Limits) {
         self.failures = self.failures.saturating_add(1);
         self.paused |= self.failures >= limits.pause_after_failures;
@@ -292,24 +300,46 @@ impl Bot {
         Ok(())
     }
 
+    fn prepare(
+        root: &Path,
+        id: &str,
+        store: &Store,
+        state: &mut State,
+        confirm: Option<&str>,
+    ) -> Result<Self> {
+        let result = Self::load(root, id).and_then(|bot| {
+            if bot.fingerprint != confirm.unwrap_or(&state.confirmed) {
+                return Err(Error::ConfirmationRequired);
+            }
+            bot.recover(store, state)?;
+            Ok(bot)
+        });
+        state.protect_pending(store, result)
+    }
+
     fn recover(&self, store: &Store, state: &mut State) -> Result<()> {
-        let Some(path) = state.private_dir.take() else {
+        let Some(path) = &state.private_dir else {
             return Ok(());
         };
         let d = &self.declaration;
         store.discard_pending(&d.id, &d.access)?;
-        state.failed(&d.limits);
+        // A path refusal must preserve the reservation and original count.
+        let mut recovered = state.clone();
+        recovered.private_dir = None;
+        recovered.failed(&d.limits);
         let receipt = Receipt {
             bot: &d.id,
             at: state.last_attempt.ok_or(Error::StateUnavailable)?,
             elapsed_ms: 0,
             outcome: Outcome::Failed {
                 reason: Error::Interrupted,
-                paused: state.paused,
+                paused: recovered.paused,
             },
         };
-        store.record(&receipt, Some(&path))?;
-        store.save(state)
+        store.record(&receipt, Some(path))?;
+        store.save(&recovered)?;
+        *state = recovered;
+        Ok(())
     }
 
     pub fn enable(&self, confirm: &str) -> Result<()> {
@@ -331,12 +361,11 @@ impl Bot {
         }
         let root = root.canonicalize()?;
         let (store, mut state) = Store::lock(&root, id)?;
-        let bot = Self::load(&root, id)?;
-        if bot.fingerprint != confirm || loaded.is_some_and(|prior| prior != confirm) {
+        if loaded.is_some_and(|prior| prior != confirm) {
             return Err(Error::ConfirmationRequired);
         }
+        Self::prepare(&root, id, &store, &mut state, Some(confirm))?;
         store.runs()?;
-        bot.recover(&store, &mut state)?;
         if state.confirmed != confirm {
             state.checkpoint = None;
         }
@@ -359,12 +388,8 @@ impl Bot {
         // Lock the trusted state first so a bad declaration path can still pause the bot.
         let root = root.canonicalize()?;
         let (store, mut state) = Store::lock(&root, id)?;
-        let attempt = match Self::load(&root, id) {
+        let attempt = match Self::prepare(&root, id, &store, &mut state, None) {
             Ok(bot) => {
-                if state.confirmed != bot.fingerprint {
-                    return Err(Error::ConfirmationRequired);
-                }
-                bot.recover(&store, &mut state)?;
                 let result = store
                     .runs()
                     .and_then(|_| bot.attempt(&store, &mut state, now, runner));

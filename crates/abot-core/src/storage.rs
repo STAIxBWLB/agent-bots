@@ -214,7 +214,7 @@ impl Store {
         })?;
         let lock = BotLock(lock);
         let state = checked(&dir, Path::new(&format!("{id}.json")))?;
-        let data = match File::open(&state) {
+        let mut data = match File::open(&state) {
             Ok(file) => serde_json::from_reader(file).map_err(|_| Error::StateUnavailable)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
@@ -224,7 +224,7 @@ impl Store {
             state,
             root: root.to_owned(),
         };
-        store.remove_private(id, &data)?;
+        data.protect_pending(&store, store.remove_private(id, &data))?;
         Ok((store, data))
     }
 
@@ -233,7 +233,15 @@ impl Store {
     }
 
     pub fn private_dir(&self, id: &str) -> Result<TempDir> {
-        let dir = checked(&self.root, Path::new(".abot/state"))?;
+        let mut dir = std::env::temp_dir().canonicalize()?;
+        // A caller may set TMPDIR to the project itself. Keep host settings
+        // and private input out of the workspace even in that case.
+        if dir.starts_with(&self.root) {
+            dir = Path::new("/tmp").canonicalize()?;
+            if dir.starts_with(&self.root) {
+                return Err(Error::PathViolation);
+            }
+        }
         Ok(Builder::new()
             .prefix(&format!("abot-{id}-"))
             .rand_bytes(16)
@@ -241,13 +249,12 @@ impl Store {
             .tempdir_in(dir)?)
     }
 
-    // Never remove an arbitrary path from editable state. Require the exact
-    // bot-specific name shape under the locked workspace's real state directory.
+    // A scheduled run and its recovery can have different temp roots.
+    // Validate the recorded directory itself, never a link or a relative path.
     pub fn remove_private(&self, id: &str, state: &State) -> Result<()> {
         let Some(path) = &state.private_dir else {
             return Ok(());
         };
-        let dir = checked(&self.root, Path::new(".abot/state"))?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -257,11 +264,18 @@ impl Store {
             .is_some_and(|suffix| {
                 suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
             });
-        if !valid || !path.is_absolute() || path.as_os_str() != dir.join(name).as_os_str() {
+        if !valid || !path.is_absolute() {
             return Err(Error::PathViolation);
         }
         match path.symlink_metadata() {
             Ok(m) if m.is_dir() && m.mode() & 0o077 == 0 => {
+                // The owner of a freshly created anonymous file is our effective
+                // user, even when another user created the workspace or lock.
+                let state_dir = checked(&self.root, Path::new(".abot/state"))?;
+                let uid = tempfile::tempfile_in(state_dir)?.metadata()?.uid();
+                if m.uid() != uid || path.canonicalize()?.as_os_str() != path.as_os_str() {
+                    return Err(Error::PathViolation);
+                }
                 fs::remove_dir_all(path).map_err(|_| Error::CleanupFailed)
             }
             Ok(_) => Err(Error::PathViolation),
@@ -314,10 +328,20 @@ impl Store {
         let name = format!("{}-{}-{suffix}.json", receipt.bot, receipt.at);
         let target = checked(&dir, Path::new(&name))?;
         if recovery.is_some() && target.try_exists()? {
-            if read_text(&target, 4096)?.as_bytes() == bytes {
-                return Ok(());
+            // The reservation selects this receipt. A later confirmation can
+            // change the pause limit, but cannot change the recorded decision.
+            let saved: serde_json::Value = serde_json::from_str(&read_text(&target, 4096)?)
+                .map_err(|_| Error::StateUnavailable)?;
+            let mut expected = serde_json::json!(receipt);
+            if !saved["paused"].is_boolean() {
+                return Err(Error::StateUnavailable);
             }
-            return Err(Error::StateUnavailable);
+            expected["paused"] = saved["paused"].clone();
+            return if saved == expected {
+                Ok(())
+            } else {
+                Err(Error::StateUnavailable)
+            };
         }
         tmp.persist_noclobber(target)
             .map_err(|_| Error::StateUnavailable)?;

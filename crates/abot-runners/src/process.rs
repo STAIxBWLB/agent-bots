@@ -58,10 +58,16 @@ pub(super) fn check_interrupt() -> Result<()> {
 // Bound retries even on systems where a zombie keeps the group visible.
 const GUARD: &str = r#"
 read _
-n=0
-while [ "$n" -lt 1000 ] && kill -KILL "-$0" 2>/dev/null; do
-    n=$((n+1))
+kill -KILL "-$0" 2>/dev/null || exit 0
+/bin/sleep 0.05 &
+timer=$!
+# Also cap elapsed sleep if this shell defers reaping the timer until wait.
+ticks=50
+while [ "$ticks" -gt 0 ] && /bin/sleep 0.001 && kill -0 "$timer" 2>/dev/null; do
+    kill -KILL "-$0" 2>/dev/null || break
+    ticks=$((ticks-1))
 done
+wait "$timer"
 "#;
 
 fn helper(script: &str) -> Command {
@@ -106,8 +112,10 @@ impl Drop for Group {
         // Keep the group leader waitable until the last signal. A single
         // pass can miss a descendant in the middle of fork on macOS.
         let group = Pid::from_child(&self.anchor);
-        for _ in 0..1000 {
-            if kill_process_group(group, Signal::KILL).is_err() {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while kill_process_group(group, Signal::KILL).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+            if Instant::now() >= deadline {
                 break;
             }
         }

@@ -83,11 +83,11 @@ case "$mode" in
 esac
 "#;
 
-struct Fixture(TempDir);
+struct Fixture(TempDir, TempDir);
 
 impl Fixture {
     fn new(host: &str, mode: &str, spec: &str) -> Self {
-        let f = Self(tempfile::tempdir().unwrap());
+        let f = Self(tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let root = f.root();
         let bin = root.join(BIN);
         fs::create_dir_all(&bin).unwrap();
@@ -135,7 +135,7 @@ impl Fixture {
             .env_clear()
             .env("PATH", self.root().join(BIN))
             .env("ASUITE_HOME", self.root().join("suite"))
-            .env("TMPDIR", self.root())
+            .env("TMPDIR", self.1.path())
             .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -215,7 +215,9 @@ impl Fixture {
 fn clean(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     assert!(
-        !text.contains("MARKER") && !text.contains("abot-brief-") && !text.contains("private_dir")
+        !text.contains("MARKER")
+            && !text.contains("abot-brief-")
+            && !text.contains(r#""private_dir":"#)
     );
 }
 
@@ -460,7 +462,7 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
     let home = f.home();
     let original = f.state();
     let mut state = original.clone();
-    let foreign = root.join("abot-brief-0123456789abcdef");
+    let foreign = root.join("abot-other-0123456789abcdef");
     fs::create_dir(&foreign).unwrap();
     fs::set_permissions(&foreign, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(foreign.join("keep"), "foreign").unwrap();
@@ -477,7 +479,8 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
         fs::write(root.join(STATE), state.to_string()).unwrap();
         let failure = f.run(1);
         assert_eq!(failure["reason"], "path_violation");
-        assert!(failure["next"].is_string());
+        assert!(failure["next"].as_str().unwrap().contains("private_dir"));
+        state["paused"] = json!(true);
         assert!(foreign.join("keep").is_file() && link.is_symlink() && root.join("item").is_file());
         assert_eq!(f.state(), state);
     }
@@ -504,9 +507,10 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
             "cleanup_failed"
         }
     );
-    assert!(refused["next"].is_string());
+    assert!(refused["next"].as_str().unwrap().contains("private_dir"));
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(f.state(), original);
+    assert_eq!(f.home(), home);
+    assert_eq!(f.state()["paused"], privileged);
     assert!(f.receipts().is_empty());
     assert_eq!(
         fs::read_to_string(root.join(BIN).join("launches"))
@@ -515,6 +519,9 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
             .count(),
         1
     );
+    if privileged {
+        f.enable(f.bot().fingerprint(), 0);
+    }
     assert_eq!(f.run(0)["status"], "success");
 }
 
@@ -632,4 +639,86 @@ fn t3_remove_only_the_interrupted_bots_staging_files() {
         );
     }
     f.private_status();
+}
+
+#[test]
+fn t2_recover_after_workspace_move_and_temp_root_change() {
+    let f = Fixture::new("claude", "ignore", SPEC);
+    f.start().force();
+    let home = f.home();
+    assert!(home.is_absolute() && home.join("input.json").exists());
+    assert_eq!(home.parent().unwrap(), f.1.path().canonicalize().unwrap());
+    assert!(!home.starts_with(f.root().canonicalize().unwrap()));
+    let destination = tempfile::tempdir().unwrap();
+    let moved = destination.path().join("moved");
+    let bot = f.bot();
+    fs::rename(f.root(), &moved).unwrap();
+    let response = f
+        .command()
+        .current_dir(&moved)
+        .env("TMPDIR", destination.path())
+        .args(["enable", "brief", "--confirm", bot.fingerprint()])
+        .output()
+        .unwrap();
+    assert_eq!(checked(response, 0)["enabled"], true);
+    assert!(!home.exists());
+    let runs = status::runs(&moved, Some("brief"), None).unwrap();
+    assert_eq!(runs["runs"][0]["status"], "failed");
+}
+
+#[test]
+fn t2_pending_path_violation_pauses_until_reconfirmed() {
+    for name in ["out", DECL] {
+        let f = Fixture::new("codex", "ignore", SPEC);
+        f.start().force();
+        let original = f.state();
+        let target = f.root().join(name);
+        let saved = f.root().join("saved");
+        fs::rename(&target, &saved).unwrap();
+        symlink(&saved, &target).unwrap();
+        assert_eq!(f.run(1)["reason"], "path_violation");
+        assert_eq!(f.state()["paused"], true);
+        assert_eq!(f.state()["private_dir"], original["private_dir"]);
+        assert_eq!(f.state()["failures"], 0);
+        assert!(!f.home().exists());
+        fs::remove_file(&target).unwrap();
+        fs::rename(saved, target).unwrap();
+        f.mode("retry");
+        assert_eq!(f.run(0)["reason"], "paused");
+        assert_eq!(f.state()["failures"], 1);
+        assert!(f.state().get("private_dir").is_none());
+        assert_eq!(
+            fs::read_to_string(f.root().join(BIN).join("launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        f.enable(f.bot().fingerprint(), 0);
+        assert_eq!(f.run(0)["status"], "success");
+    }
+}
+
+#[test]
+fn t2_replay_keeps_original_receipt_after_pause_limit_changes() {
+    let f = Fixture::new("claude", "ignore", SPEC);
+    f.start().force();
+    let reserved = f.state();
+    f.enable(f.bot().fingerprint(), 0);
+    let saved = f.receipts();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["paused"], false);
+    // Simulate a kill just after the receipt was published, before the state save.
+    fs::write(f.root().join(STATE), reserved.to_string()).unwrap();
+    fs::write(
+        f.root().join(DECL),
+        SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1"),
+    )
+    .unwrap();
+    f.enable(f.bot().fingerprint(), 0);
+    assert_eq!(f.receipts(), saved);
+    assert!(f.state().get("private_dir").is_none());
+    assert_eq!(f.state()["attempts"], 1);
+    f.mode("retry");
+    assert_eq!(f.run(0)["status"], "success");
 }
