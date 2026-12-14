@@ -51,6 +51,16 @@ case "$0" in
     *)
         test -s host.json && test -s input.json
         echo "$HOME" >> "$dir/launches"
+        if [ "$mode" = path_cleanup ]; then
+            root="$dir/../../.."
+            /bin/mv "$root/out" "$root/saved"
+            /bin/ln -s saved "$root/out"
+            /bin/mkdir blocked
+            : > blocked/item
+            /bin/chmod 0500 blocked
+            echo '{"status":"done","text":"REPLY_MARKER"}'
+            exit
+        fi
         if [ "$mode" = retry ]; then
             if [ -f "$dir/previous" ]; then
                 read -r group < "$dir/previous"
@@ -720,5 +730,47 @@ fn t2_replay_keeps_original_receipt_after_pause_limit_changes() {
     assert!(f.state().get("private_dir").is_none());
     assert_eq!(f.state()["attempts"], 1);
     f.mode("retry");
+    assert_eq!(f.run(0)["status"], "success");
+}
+
+#[test]
+fn t2_path_violation_pauses_before_private_cleanup() {
+    let f = Fixture::new(
+        "claude",
+        "path_cleanup",
+        &SPEC.replace("pause_after_failures = 2", "pause_after_failures = 4"),
+    );
+    let root = f.root();
+    let failure = f.run(1);
+    let state = f.state();
+    let launches = root.join(BIN).join("launches");
+    let initial = fs::read_to_string(&launches).unwrap();
+    let home = Path::new(initial.trim());
+    // Root can remove files even from the mode 0500 directory.
+    if Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .unwrap()
+        .stdout
+        == b"0\n"
+    {
+        assert_eq!(failure["reason"], "path_violation");
+        assert!(!home.exists());
+    } else {
+        fs::set_permissions(home.join("blocked"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(failure["reason"], "cleanup_failed");
+        assert_eq!(state["private_dir"], initial.trim());
+    }
+    assert_eq!(state["paused"], true);
+    fs::remove_file(root.join("out")).unwrap();
+    fs::rename(root.join("saved"), root.join("out")).unwrap();
+    f.mode("retry");
+    assert_eq!(f.run(0)["reason"], "paused");
+    assert!(!home.exists());
+    assert_eq!(fs::read_to_string(launches).unwrap(), initial);
+    assert_eq!(f.state()["attempts"], 1);
+    assert_eq!(f.state()["failures"], 1);
+    f.enable(f.bot().fingerprint(), 0);
+    assert_eq!(f.state()["failures"], 0);
     assert_eq!(f.run(0)["status"], "success");
 }

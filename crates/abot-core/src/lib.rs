@@ -388,32 +388,36 @@ impl Bot {
         // Lock the trusted state first so a bad declaration path can still pause the bot.
         let root = root.canonicalize()?;
         let (store, mut state) = Store::lock(&root, id)?;
-        let attempt = match Self::prepare(&root, id, &store, &mut state, None) {
-            Ok(bot) => {
-                let result = store
-                    .runs()
-                    .and_then(|_| bot.attempt(&store, &mut state, now, runner));
-                if result.is_err() {
-                    state.failed(&bot.declaration.limits);
-                }
-                result
-            }
+        let prepared = Self::prepare(&root, id, &store, &mut state, None);
+        let attempt = match &prepared {
+            Ok(bot) => store
+                .runs()
+                .and_then(|_| bot.attempt(&store, &mut state, now, runner)),
             Err(Error::PathViolation) if state.private_dir.is_none() => Err(Error::PathViolation),
-            Err(error) => return Err(error),
+            Err(error) => return Err(*error),
         };
+        // A cleanup failure or a kill during receipt publication must not
+        // let a path violation bypass reconfirmation.
+        if matches!(attempt, Err(Error::PathViolation)) {
+            state.paused = true;
+            store.save(&state)?;
+        }
+        // If recovery is needed it counts the reservation itself.
+        if let Ok(bot) = prepared
+            && attempt.is_err()
+        {
+            state.failed(&bot.declaration.limits);
+        }
         // TempDir normally removed the home when attempt returned. If it
         // couldn't, retain the reservation on disk for the next recovery.
         store.remove_private(id, &state)?;
         let reserved = state.private_dir.take().is_some();
         let outcome = match attempt {
             Ok(outcome) => outcome,
-            Err(reason) => {
-                state.paused |= reason == Error::PathViolation;
-                Outcome::Failed {
-                    reason,
-                    paused: state.paused,
-                }
-            }
+            Err(reason) => Outcome::Failed {
+                reason,
+                paused: state.paused,
+            },
         };
         let receipt = Receipt {
             bot: id,

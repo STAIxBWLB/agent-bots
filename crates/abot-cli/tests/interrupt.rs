@@ -329,5 +329,17 @@ fn interrupt_stalled_chat_terminates_by_signal_and_releases_lock() {
             serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"],
             "success"
         );
+        let receipts: Vec<Value> = fs::read_dir(root.join(".abot/state/runs"))
+            .unwrap()
+            .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+            .collect();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(
+            receipts
+                .iter()
+                .filter(|r| r["status"] == "failed" && r["reason"] == "interrupted")
+                .count(),
+            1
+        );
     }
 }

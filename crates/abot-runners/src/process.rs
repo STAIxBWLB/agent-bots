@@ -33,8 +33,8 @@ pub fn install_interrupts() -> Result<()> {
     Ok(())
 }
 
-// No child or private home remains once the chat resolver returns. Preserve
-// normal termination during a blocking HTTP request instead of delaying it.
+// The resolver has exited. Allow prompt termination during blocking HTTP.
+// The next run or enable recovers the reservation and empty private home.
 pub(super) fn resume_default_for_chat() -> Result<()> {
     if let Some(flags) = INTERRUPTS.get() {
         flags.default_action.store(true, Ordering::SeqCst);
