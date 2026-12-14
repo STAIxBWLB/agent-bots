@@ -1,4 +1,5 @@
 use super::{Error, MAX_INPUT, Receipt, Result, State};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -67,6 +68,10 @@ pub(super) fn read_text(path: &Path, limit: usize) -> Result<String> {
 }
 
 pub(super) const MAX_ENTRIES: usize = 1024;
+
+// Validated paths have no control characters. Quotes can double their bytes,
+// plus two delimiters and a comma per ID, brackets and the old receipt budget.
+pub(super) const MAX_RECEIPT: usize = 2 * MAX_INPUT + 3 * MAX_ENTRIES + 2 + 4096;
 
 pub(super) struct Inputs {
     pub json: String,
@@ -197,6 +202,38 @@ impl Drop for BotLock {
     }
 }
 
+// Only a launch can reserve an attempt. A skip cannot settle one.
+#[derive(Deserialize)]
+struct RecordedReceipt {
+    bot: String,
+    at: u64,
+    #[serde(rename = "elapsed_ms")]
+    _elapsed_ms: u64,
+    #[serde(flatten)]
+    outcome: RecordedOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RecordedOutcome {
+    Failed {
+        reason: String,
+        paused: bool,
+    },
+    Success {
+        checkpoint: String,
+        // The field is required even for observe mode, which writes null.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        artifact_sha256: Option<String>,
+        items: Vec<String>,
+    },
+}
+
+fn reserved_name(bot: &str, at: u64, path: &Path) -> String {
+    let suffix = super::digest(path.as_os_str().as_encoded_bytes());
+    format!("{bot}-{at}-{suffix}.json")
+}
+
 pub(super) struct Store {
     _lock: BotLock,
     state: PathBuf,
@@ -315,34 +352,62 @@ impl Store {
         atomic(&self.state, &bytes)
     }
 
-    pub fn record(&self, receipt: &Receipt<'_>, recovery: Option<&Path>) -> Result<()> {
+    pub fn reserved_receipt(
+        &self,
+        id: &str,
+        at: u64,
+        path: &Path,
+    ) -> Result<Option<RecordedOutcome>> {
+        let target = checked(&self.runs()?, Path::new(&reserved_name(id, at, path)))?;
+        if !target.try_exists()? {
+            return Ok(None);
+        }
+        let raw = read_text(&target, MAX_RECEIPT).map_err(|_| Error::StateUnavailable)?;
+        let saved: RecordedReceipt =
+            serde_json::from_str(&raw).map_err(|_| Error::StateUnavailable)?;
+        if saved.bot != id || saved.at != at {
+            return Err(Error::StateUnavailable);
+        }
+        let valid = match &saved.outcome {
+            // Deserialize from a string explicitly. Serde also accepts an
+            // externally tagged object for a unit variant of Error.
+            RecordedOutcome::Failed { reason, paused } => {
+                serde_json::from_value::<Error>(reason.clone().into())
+                    .is_ok_and(|error| error != Error::PathViolation || *paused)
+            }
+            RecordedOutcome::Success {
+                checkpoint,
+                artifact_sha256,
+                items,
+            } => {
+                super::status::hash(checkpoint)
+                    && artifact_sha256.as_deref().is_none_or(super::status::hash)
+                    && (1..=MAX_ENTRIES).contains(&items.len())
+                    && items.iter().map(String::len).sum::<usize>() <= MAX_INPUT
+                    && items.windows(2).all(|pair| pair[0] < pair[1])
+                    && items
+                        .iter()
+                        .all(|item| validate_relative(Path::new(item)).is_ok())
+            }
+        };
+        if !valid {
+            return Err(Error::StateUnavailable);
+        }
+        Ok(Some(saved.outcome))
+    }
+
+    pub fn record(&self, receipt: &Receipt<'_>, reservation: Option<&Path>) -> Result<()> {
         let dir = self.runs()?;
         let bytes = serde_json::to_vec(receipt).map_err(|_| Error::StateUnavailable)?;
         let tmp = stage(&dir, &format!(".{}.receipt.tmp", receipt.bot), &bytes)?;
-        // Replaying an interrupted recovery must address the same receipt.
-        // Ordinary receipts keep their staging inode across publication.
-        let suffix = match recovery {
-            Some(path) => super::digest(path.as_os_str().as_encoded_bytes()),
-            None => tmp.as_file().metadata()?.ino().to_string(),
-        };
-        let name = format!("{}-{}-{suffix}.json", receipt.bot, receipt.at);
-        let target = checked(&dir, Path::new(&name))?;
-        if recovery.is_some() && target.try_exists()? {
-            // The reservation selects this receipt. A later confirmation can
-            // change the pause limit, but cannot change the recorded decision.
-            let saved: serde_json::Value = serde_json::from_str(&read_text(&target, 4096)?)
-                .map_err(|_| Error::StateUnavailable)?;
-            let mut expected = serde_json::json!(receipt);
-            if !saved["paused"].is_boolean() {
-                return Err(Error::StateUnavailable);
+        let name = match reservation {
+            Some(path) => reserved_name(receipt.bot, receipt.at, path),
+            None => {
+                let ino = tmp.as_file().metadata()?.ino();
+                format!("{}-{}-{ino}.json", receipt.bot, receipt.at)
             }
-            expected["paused"] = saved["paused"].clone();
-            return if saved == expected {
-                Ok(())
-            } else {
-                Err(Error::StateUnavailable)
-            };
-        }
+        };
+        let target = checked(&dir, Path::new(&name))?;
         tmp.persist_noclobber(target)
             .map_err(|_| Error::StateUnavailable)?;
         Ok(())
