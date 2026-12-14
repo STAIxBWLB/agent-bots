@@ -5,7 +5,7 @@ use abot_runners::OfflineRunner;
 use serde_json::json;
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -34,6 +34,10 @@ fn next_step(error: Error) -> &'static str {
             "Check for links and overlapping or hidden paths before reconfirming."
         }
         Error::InvalidInput => "Check the input files for valid UTF-8 and the input size limit.",
+        Error::InvalidOffset => "Use +HH:MM or -HH:MM with hours 00 to 23 and minutes 00 to 59.",
+        Error::InvalidReference => {
+            "Check the reference file size, JSONL fields, item paths and unique dates."
+        }
         Error::SkillUnavailable => "Check that askill resolve returns a readable skill file.",
         Error::Interrupted => "Run interrupted by a signal. Check bot status before retrying.",
         Error::Timeout => "Check the skill resolver and runner response time against timeout_sec.",
@@ -55,6 +59,17 @@ fn execute(args: &[&str]) -> Result<u8> {
             Bot::load(&root, id)?.enable(confirm)?;
             println!("{}", json!({"enabled": true}));
         }
+        ["compare", id, "--reference", file, "--utc-offset", offset] => {
+            let report = abot_core::compare(&root, id, Path::new(file), offset)?;
+            let mut output = json!(report);
+            let matches = report.matches();
+            if !matches {
+                output["next"] =
+                    json!("Check the reference and successful receipts for each unmatched date.");
+            }
+            writeln!(io::stdout().lock(), "{output}")?;
+            return Ok(u8::from(!matches));
+        }
         ["run", id] => {
             abot_runners::install_interrupts()?;
             let suite = env::var_os("ASUITE_HOME")
@@ -69,7 +84,11 @@ fn execute(args: &[&str]) -> Result<u8> {
                 .map_err(|_| Error::StateUnavailable)?
                 .as_secs();
             let receipt = Bot::run(&root, id, now, &runner)?;
-            let printed = writeln!(io::stdout().lock(), "{}", json!(receipt));
+            let mut public = json!(receipt);
+            if let Some(fields) = public.as_object_mut() {
+                fields.remove("items");
+            }
+            let printed = writeln!(io::stdout().lock(), "{public}");
             if let Outcome::Failed { reason, .. } = receipt.outcome {
                 let mut diagnostic = json!({"next": next_step(reason)});
                 if printed.is_err() {
@@ -81,7 +100,7 @@ fn execute(args: &[&str]) -> Result<u8> {
         }
         _ => {
             eprintln!(
-                "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | mcp"
+                "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | compare <id> --reference <file> --utc-offset <+HH:MM|-HH:MM> | mcp"
             );
             return Ok(2);
         }
@@ -102,7 +121,11 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("{}", json!({"reason":error,"next":next_step(error)}));
-            ExitCode::from(if error == Error::Busy { 75 } else { 1 })
+            ExitCode::from(match error {
+                Error::Busy => 75,
+                Error::InvalidOffset => 2,
+                _ => 1,
+            })
         }
     }
 }

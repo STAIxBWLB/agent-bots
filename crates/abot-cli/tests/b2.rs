@@ -217,7 +217,14 @@ fn t1_both_hosts_share_receipts_and_cleanup() {
                 .path();
             let raw = fs::read(file).unwrap();
             clean(&raw);
-            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), receipt);
+            let mut saved: Value = serde_json::from_slice(&raw).unwrap();
+            if code == 0 {
+                assert_eq!(
+                    saved.as_object_mut().unwrap().remove("items"),
+                    Some(json!(["inputs/item"]))
+                );
+            }
+            assert_eq!(saved, receipt);
             let artifact = f.root().join("out/brief.md");
             if code == 0 {
                 assert_eq!(receipt["status"], "success");

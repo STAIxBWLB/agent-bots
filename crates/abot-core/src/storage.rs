@@ -1,5 +1,5 @@
 use super::{Error, MAX_INPUT, Receipt, Result, State};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -66,13 +66,23 @@ pub(super) fn read_text(path: &Path, limit: usize) -> Result<String> {
     Ok(text)
 }
 
-pub(super) fn inputs(root: &Path, paths: &[PathBuf]) -> Result<Option<String>> {
-    let mut pending = paths.to_vec();
+pub(super) const MAX_ENTRIES: usize = 1024;
+
+pub(super) struct Inputs {
+    pub json: String,
+    pub items: Vec<String>,
+}
+
+pub(super) fn inputs(root: &Path, paths: &[PathBuf]) -> Result<Option<Inputs>> {
+    // A declared directory gives each child its own ID. Descendants keep that
+    // ID, but only a file that enters the checkpoint contributes an item.
+    let mut pending: Vec<_> = paths.iter().cloned().map(|p| (p, None)).collect();
+    let mut items = BTreeSet::new();
     let mut files = BTreeMap::new();
     let mut remaining = MAX_INPUT;
     // Bound traversal as well as payload size, including empty directories.
-    let mut entries = 1024usize;
-    while let Some(relative) = pending.pop() {
+    let mut entries = MAX_ENTRIES;
+    while let Some((relative, item)) = pending.pop() {
         entries = entries.checked_sub(1).ok_or(Error::InvalidInput)?;
         validate_relative(&relative)?;
         let path = checked(root, &relative)?;
@@ -81,13 +91,17 @@ pub(super) fn inputs(root: &Path, paths: &[PathBuf]) -> Result<Option<String>> {
                 if pending.len() >= entries {
                     return Err(Error::InvalidInput);
                 }
-                pending.push(relative.join(child?.file_name()));
+                let child = relative.join(child?.file_name());
+                let id = item.clone().unwrap_or_else(|| child.clone());
+                pending.push((child, Some(id)));
             }
         } else {
             let text = read_text(&path, remaining).map_err(|_| Error::InvalidInput)?;
             remaining = remaining
                 .checked_sub(relative.as_os_str().len() + text.len())
                 .ok_or(Error::InvalidInput)?;
+            let id = item.as_ref().unwrap_or(&relative);
+            items.insert(id.to_str().ok_or(Error::PathViolation)?.to_owned());
             files.insert(relative, text);
         }
     }
@@ -98,7 +112,10 @@ pub(super) fn inputs(root: &Path, paths: &[PathBuf]) -> Result<Option<String>> {
     if json.len() > MAX_INPUT {
         return Err(Error::InvalidInput);
     }
-    Ok(Some(json))
+    Ok(Some(Inputs {
+        json,
+        items: items.into_iter().collect(),
+    }))
 }
 
 // Compare actual ancestors so case folding and normalization cannot feed an

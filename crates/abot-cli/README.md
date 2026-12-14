@@ -48,6 +48,19 @@ CLAUDECODE = "1"
 - During skill resolution or a headless turn, SIGINT, SIGTERM and SIGHUP stop the child process group. The CLI removes temporary host files, records an interrupted attempt and exits 1. Check bot status before retrying. `abot run` handles these signals even if it inherits them as ignored, so `nohup` does not protect a run from SIGHUP. SIGKILL cannot be caught and may leave a child process or temporary input behind.
 - A clock rollback cannot replenish the daily quota. Only a later UTC day starts a new allowance.
 
+# Compare daily coverage offline
+
+Run `abot compare brief --reference reference.jsonl --utc-offset +09:00`. Use a signed offset from `-23:59` to `+23:59`. The reference must be a workspace-relative UTF-8 file up to 16 MiB under the input path rules. Use one JSON object per date.
+
+```jsonl
+{"date":"2024-02-28","items":[],"artifacts":0}
+{"date":"2024-02-29","items":["inputs/report","inputs/note.txt"],"artifacts":1}
+```
+
+- An item is a declared file or an immediate child of a declared directory that contributes at least one file. Its ID is the workspace-relative path. Keep the reference and successful receipts private. CLI and MCP output omit item names.
+- Stage each day's inputs separately. Comparison reads receipts without locking or launching a runner. It combines successful runs by local date and counts a replaced artifact once. Daily quotas still use UTC.
+- Exit 0 means every day matches. Exit 1 indicates a mismatch or unusable evidence, including an unlisted successful day inside the range or an older success without items. Unknown item counts are `null`. Exit 2 indicates incorrect usage.
+
 # Read-only status
 
 Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. Use `tools/list` to discover the four tools and `tools/call` to call one. No status request creates state or launches a runner.

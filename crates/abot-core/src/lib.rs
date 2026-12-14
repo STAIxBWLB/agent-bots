@@ -1,7 +1,9 @@
 //! One confirmed, locked bot run. Only the core chooses artifact paths.
+mod compare;
 pub mod status;
 mod storage;
 
+pub use compare::{Comparison, compare};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,8 @@ pub enum Error {
     StateUnavailable,
     PathViolation,
     InvalidInput,
+    InvalidOffset,
+    InvalidReference,
     SkillUnavailable,
     Timeout,
     Interrupted,
@@ -231,6 +235,7 @@ pub enum Outcome {
     Success {
         checkpoint: String,
         artifact_sha256: Option<String>,
+        items: Vec<String>,
     },
 }
 
@@ -372,7 +377,7 @@ impl Bot {
         let Some(input) = inputs(&self.root, &d.access.read_paths)? else {
             return Ok(Outcome::Skipped { reason: "empty" });
         };
-        let checkpoint = digest(input.as_bytes());
+        let checkpoint = digest(input.json.as_bytes());
         if state.checkpoint.as_ref() == Some(&checkpoint) {
             return Ok(Outcome::Skipped {
                 reason: "unchanged",
@@ -400,7 +405,7 @@ impl Bot {
             pii: d.run.pii,
             task: &d.task,
             skill: &d.skills.names[0],
-            input: &input,
+            input: &input.json,
             timeout,
         });
         // Recheck even on runner failure. A swapped link must suspend immediately.
@@ -434,6 +439,7 @@ impl Bot {
         Ok(Outcome::Success {
             checkpoint,
             artifact_sha256,
+            items: input.items,
         })
     }
 }

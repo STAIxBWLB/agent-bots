@@ -26,7 +26,11 @@ pub fn list(root: &Path) -> Result<Value> {
 }
 
 fn state_dir(root: &Path) -> Result<Option<PathBuf>> {
-    let dir = storage::checked(root, Path::new(".abot/state"))?;
+    let base = storage::checked(root, Path::new(".abot"))?;
+    if !base.try_exists()? {
+        return Ok(None);
+    }
+    let dir = storage::checked(&base, Path::new("state"))?;
     Ok(dir.try_exists()?.then_some(dir))
 }
 
@@ -46,27 +50,23 @@ pub fn show(root: &Path, id: &str) -> Result<Value> {
 }
 
 #[derive(Deserialize)]
-struct Run {
+pub(super) struct Run {
     bot: String,
-    at: u64,
+    pub at: u64,
     elapsed_ms: u64,
-    status: String,
+    pub status: String,
     reason: Option<String>,
     paused: Option<bool>,
-    artifact_sha256: Option<String>,
+    pub artifact_sha256: Option<String>,
+    pub items: Option<Vec<String>>,
 }
 
-fn hash(value: &str) -> bool {
+pub(super) fn hash(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl Run {
-    fn project(&self, run_id: &str, detail: bool) -> Result<Value> {
-        if !identifier(&self.bot)
-            || !matches!(self.status.as_str(), "success" | "failed" | "skipped")
-        {
-            return Err(Error::StateUnavailable);
-        }
+    fn project(&self, run_id: &str, detail: bool) -> Value {
         let mut view = json!({"run_id":run_id,"bot":self.bot,"at":self.at,"status":self.status});
         if detail {
             view["elapsed_ms"] = json!(self.elapsed_ms);
@@ -82,8 +82,53 @@ impl Run {
                 }
             }
         }
-        Ok(view)
+        view
     }
+}
+
+// Validated paths have no control characters. Quotes can double their bytes,
+// plus two delimiters and a comma per ID, brackets and the old receipt budget.
+const MAX_RECEIPT: usize = 2 * super::MAX_INPUT + 3 * storage::MAX_ENTRIES + 2 + 4096;
+
+pub(super) fn visit_runs(
+    root: &Path,
+    bot: Option<&str>,
+    run_id: Option<&str>,
+    mut visit: impl FnMut(String, Run) -> Result<()>,
+) -> Result<()> {
+    let Some(state) = state_dir(root)? else {
+        return Ok(());
+    };
+    let dir = storage::checked(&state, Path::new("runs"))?;
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name();
+        let path = Path::new(&name);
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let key = digest(name.as_encoded_bytes());
+        if run_id.is_some_and(|requested| requested != key) {
+            continue;
+        }
+        let file = storage::checked(&dir, path)?;
+        let raw = storage::read_text(&file, MAX_RECEIPT).map_err(|_| Error::StateUnavailable)?;
+        let run: Run = serde_json::from_str(&raw).map_err(|_| Error::StateUnavailable)?;
+        if bot.is_some_and(|id| id != run.bot) {
+            continue;
+        }
+        if !identifier(&run.bot) || !matches!(run.status.as_str(), "success" | "failed" | "skipped")
+        {
+            return Err(Error::StateUnavailable);
+        }
+        visit(key, run)?;
+        if run_id.is_some() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub fn runs(root: &Path, bot: Option<&str>, run_id: Option<&str>) -> Result<Value> {
@@ -91,38 +136,16 @@ pub fn runs(root: &Path, bot: Option<&str>, run_id: Option<&str>) -> Result<Valu
         return Err(Error::InvalidInput);
     }
     let mut rows = BTreeMap::new();
-    if let Some(state) = state_dir(root)? {
-        let dir = storage::checked(&state, Path::new("runs"))?;
-        if dir.try_exists()? {
-            for entry in fs::read_dir(&dir)? {
-                let name = entry?.file_name();
-                let path = Path::new(&name);
-                if path.extension().is_none_or(|ext| ext != "json") {
-                    continue;
-                }
-                let key = digest(name.as_encoded_bytes());
-                if run_id.is_some_and(|requested| requested != key) {
-                    continue;
-                }
-                let file = storage::checked(&dir, path)?;
-                let run: Run = serde_json::from_str(&storage::read_text(&file, 4096)?)
-                    .map_err(|_| Error::StateUnavailable)?;
-                if bot.is_some_and(|id| id != run.bot) {
-                    continue;
-                }
-                let view = run.project(&key, run_id.is_some())?;
-                if run_id.is_some() {
-                    return Ok(view);
-                }
-                rows.insert((run.at, key), view);
-                if rows.len() > 100 {
-                    rows.pop_first();
-                }
-            }
+    visit_runs(root, bot, run_id, |key, run| {
+        let view = run.project(&key, run_id.is_some());
+        rows.insert((run.at, key), view);
+        if rows.len() > 100 {
+            rows.pop_first();
         }
-    }
+        Ok(())
+    })?;
     if run_id.is_some() {
-        return Err(Error::InvalidInput);
+        return rows.into_values().next().ok_or(Error::InvalidInput);
     }
     Ok(json!({"runs":rows.into_values().rev().collect::<Vec<_>>()}))
 }
