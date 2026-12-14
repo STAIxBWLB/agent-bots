@@ -4,6 +4,7 @@ use abot_core::{Bot, Error, Outcome, Result};
 use abot_runners::OfflineRunner;
 use serde_json::json;
 use std::env;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -34,6 +35,7 @@ fn next_step(error: Error) -> &'static str {
         }
         Error::InvalidInput => "Check the input files for valid UTF-8 and the input size limit.",
         Error::SkillUnavailable => "Check that askill resolve returns a readable skill file.",
+        Error::Interrupted => "Run interrupted by a signal. Check bot status before retrying.",
         Error::Timeout => "Check the skill resolver and runner response time against timeout_sec.",
         Error::ChatFailed => "Check the configured loopback stub and its HTTP status.",
         Error::InvalidOutput => "Check the runner response format and nonempty text output.",
@@ -54,6 +56,7 @@ fn execute(args: &[&str]) -> Result<u8> {
             println!("{}", json!({"enabled": true}));
         }
         ["run", id] => {
+            abot_runners::install_interrupts()?;
             let suite = env::var_os("ASUITE_HOME")
                 .map(PathBuf::from)
                 .or_else(|| env::home_dir().map(|home| home.join(".agenthub/suite")))
@@ -66,9 +69,13 @@ fn execute(args: &[&str]) -> Result<u8> {
                 .map_err(|_| Error::StateUnavailable)?
                 .as_secs();
             let receipt = Bot::run(&root, id, now, &runner)?;
-            println!("{}", json!(receipt));
+            let printed = writeln!(io::stdout().lock(), "{}", json!(receipt));
             if let Outcome::Failed { reason, .. } = receipt.outcome {
-                eprintln!("{}", json!({"next":next_step(reason)}));
+                let mut diagnostic = json!({"next": next_step(reason)});
+                if printed.is_err() {
+                    diagnostic["reason"] = json!(reason);
+                }
+                let _ = writeln!(io::stderr().lock(), "{diagnostic}");
                 return Ok(1);
             }
         }

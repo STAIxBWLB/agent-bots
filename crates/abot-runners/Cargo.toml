@@ -14,3 +14,4 @@ serde.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 rustix = { version = "1", features = ["event", "process"] }
+signal-hook = { version = "0.4", default-features = false }

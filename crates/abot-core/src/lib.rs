@@ -27,6 +27,7 @@ pub enum Error {
     InvalidInput,
     SkillUnavailable,
     Timeout,
+    Interrupted,
     ChatFailed,
     AttributionRequired,
     AgentFailed,
