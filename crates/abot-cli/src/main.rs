@@ -53,6 +53,7 @@ fn next_step(error: Error) -> &'static str {
 fn execute(args: &[&str]) -> Result<u8> {
     let root = env::current_dir()?;
     match args {
+        ["--version"] => writeln!(io::stdout().lock(), "abot {}", env!("CARGO_PKG_VERSION"))?,
         ["mcp"] => mcp::serve(&root)?,
         ["validate", id] => {
             let bot = Bot::load(&root, id)?;
