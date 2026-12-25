@@ -12,6 +12,9 @@ abot() {
   env -i HOME="$work/home" PATH="$work/bin" "$binary" "$@"
 }
 [ "$(abot --version)" = "abot $version" ]
+abot manifest --json > "$work/manifest"
+grep -Fq "{\"name\":\"abot\",\"version\":\"$version\",\"mcp\":{\"server\":\"abot\",\"tools\":[" "$work/manifest"
+grep -Fq '{"name":"abot_list","readOnly":true}' "$work/manifest"
 cat > .abot/bots/smoke.toml <<'TOML'
 schema = 1
 id = "smoke"
@@ -42,4 +45,4 @@ fingerprint=$(sed -n 's/^{"fingerprint":"\([a-f0-9]*\)"}$/\1/p' validation)
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | abot mcp > response
 grep -Fq '"tools":[' response
 grep -Fq '"name":"abot_list"' response
-echo "Version, validation, confirmation and MCP passed for abot $version"
+echo "Version, manifest, validation, confirmation and MCP passed for abot $version"

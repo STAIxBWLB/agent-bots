@@ -41,7 +41,9 @@ command -v abot
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `abot`. Release archives contain the standalone CLI. The Suite manifest and catalog entry are separate work.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `abot` as an opt-in release tool pinned to 0.1.1. That release has no manifest, so Suite installs the binary only and registers no MCP server.
+
+`abot manifest --json` declares the version and the four read-only status tools of `abot mcp`. Suite reads it at activation. `asuite sync --tools abot` then previews the MCP registration, and adding `--apply` writes it. This needs the release that ships the manifest, which is not published yet, and a catalog pin to that release. `abot` never edits host configuration itself.
 
 ## Cut a release
 
