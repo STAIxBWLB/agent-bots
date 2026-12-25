@@ -43,7 +43,8 @@ TOML
 abot validate smoke > validation
 fingerprint=$(sed -n 's/^{"fingerprint":"\([a-f0-9]*\)"}$/\1/p' validation)
 [ "${#fingerprint}" -eq 64 ]
-[ "$(abot enable smoke --confirm "$fingerprint")" = '{"enabled":true}' ]
+abot enable smoke --confirm "$fingerprint" > enabled
+printf '%s\n' '{"enabled":true}' | cmp - enabled
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | abot mcp > response
 grep -Fq '"tools":[' response
 grep -Fq '"name":"abot_list"' response

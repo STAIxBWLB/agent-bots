@@ -114,7 +114,7 @@ impl Config {
         if pii && (!profile.on_prem || !ip.is_loopback()) {
             return Err(Error::PiiRequiresOnPrem);
         }
-        // A request URL cannot carry an IPv6 zone.
+        // A request URL cannot carry an IPv6 zone. Zone 0 means none, so dropping it is safe.
         let zoned = matches!(profile.address, SocketAddr::V6(v6) if v6.scope_id() != 0);
         if !allowed_address(ip) || zoned || profile.model.trim().is_empty() {
             return Err(Error::InvalidProfile);
@@ -381,6 +381,7 @@ mod tests {
                 );
             }
         }
+        assert!(chat("[::1%0]:8080", true, false, false).is_ok());
         for name in [
             "localhost:8080",
             "gateway.invalid:8080",
