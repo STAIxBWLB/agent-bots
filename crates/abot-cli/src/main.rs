@@ -50,7 +50,33 @@ fn next_step(error: Error) -> &'static str {
     }
 }
 
+// One line in the field order of the documented contract.
+fn manifest() -> String {
+    let tools = abot_core::status::TOOLS.map(|name| json!({"name":name,"readOnly":true}));
+    format!(
+        r#"{{"name":"abot","version":{},"mcp":{}}}"#,
+        json!(env!("CARGO_PKG_VERSION")),
+        json!({"server":"abot","tools":tools})
+    )
+}
+
+fn usage() -> Result<u8> {
+    eprintln!(
+        "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | compare <id> --reference <file> --utc-offset <+HH:MM|-HH:MM> | mcp | manifest --json"
+    );
+    Ok(2)
+}
+
 fn execute(args: &[&str]) -> Result<u8> {
+    // The manifest needs its --json flag and no working directory.
+    if args == ["manifest", "--json"] {
+        writeln!(io::stdout().lock(), "{}", manifest())?;
+        return Ok(0);
+    }
+    let args = args.strip_suffix(&["--json"]).unwrap_or(args);
+    if args.first() == Some(&"manifest") {
+        return usage();
+    }
     let root = env::current_dir()?;
     match args {
         ["--version"] => writeln!(io::stdout().lock(), "abot {}", env!("CARGO_PKG_VERSION"))?,
@@ -102,12 +128,7 @@ fn execute(args: &[&str]) -> Result<u8> {
                 return Ok(1);
             }
         }
-        _ => {
-            eprintln!(
-                "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | compare <id> --reference <file> --utc-offset <+HH:MM|-HH:MM> | mcp"
-            );
-            return Ok(2);
-        }
+        _ => return usage(),
     }
     Ok(0)
 }
@@ -121,7 +142,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match execute(args.strip_suffix(&["--json"]).unwrap_or(&args)) {
+    match execute(&args) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("{}", json!({"reason":error,"next":next_step(error)}));
