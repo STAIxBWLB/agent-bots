@@ -34,6 +34,7 @@ pub enum Error {
     Timeout,
     Interrupted,
     ChatFailed,
+    CredentialUnavailable,
     AttributionRequired,
     AgentFailed,
     TurnLimit,
