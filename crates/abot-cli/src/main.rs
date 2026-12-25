@@ -19,7 +19,9 @@ fn next_step(error: Error) -> &'static str {
         Error::ConfirmationRequired => {
             "Review the declaration, run abot validate and confirm its fingerprint with abot enable."
         }
-        Error::PiiRequiresOnPrem => "Select an on-premises profile for this run kind.",
+        Error::PiiRequiresOnPrem => {
+            "Private input needs a profile for this run kind with on_prem = true. A chat profile also needs a loopback address."
+        }
         Error::AttributionRequired => {
             "Check the native attribution marker for the selected fixture host."
         }
@@ -50,7 +52,9 @@ fn next_step(error: Error) -> &'static str {
         Error::CredentialUnavailable => {
             "The key file is missing, unsafe or malformed. Set key_file in the suite profile to the absolute path of a regular file, not a link, that you own with mode 0600 and that holds 1 to 4096 visible ASCII characters."
         }
-        Error::InvalidOutput => "Check the runner response format and nonempty text output.",
+        Error::InvalidOutput => {
+            "Check the runner response format and nonempty text output. A chat reply that contains the configured key is also refused."
+        }
         Error::OutputTooLarge => "Reduce the response to fit the wire and artifact limits.",
     }
 }

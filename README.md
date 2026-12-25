@@ -12,7 +12,7 @@ In the download directory, set the tag and target to match your files. This exam
 
 ```sh
 set -eu
-tag=v0.1.1
+tag=v0.2.0
 target=aarch64-apple-darwin
 stem="abot-${tag}-${target}"
 if command -v sha256sum >/dev/null; then
@@ -41,9 +41,9 @@ command -v abot
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `abot` as an opt-in release tool with pin 0.1.1. Release 0.1.1 has no manifest, so Suite installs its binary only and registers no MCP server.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `abot` as an opt-in release tool. The catalog pin is a minimum version. Releases before 0.2.0 have no manifest, so Suite installs their binary only and registers no MCP server.
 
-`abot manifest --json` declares the version and the four read-only status tools of `abot mcp`. Suite reads it at activation. `asuite sync --tools abot` then previews the MCP registration, and adding `--apply` writes it. This needs an active `abot` release that ships the manifest, and none is published yet. The catalog pin is a minimum version. Raising it is a planned catalog update, not a requirement. `abot` never edits host configuration itself.
+`abot manifest --json` declares the version and the four read-only status tools of `abot mcp`. Suite reads it at activation. `asuite sync --tools abot` then previews the MCP registration, and adding `--apply` writes it. This needs `abot` 0.2.0 or later to be active in Suite. `abot` never edits host configuration itself.
 
 ## Cut a release
 

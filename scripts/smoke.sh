@@ -11,9 +11,12 @@ cd "$work/workspace"
 abot() {
   env -i HOME="$work/home" PATH="$work/bin" "$binary" "$@"
 }
-[ "$(abot --version)" = "abot $version" ]
-expected='{"name":"abot","version":"'$version'","mcp":{"server":"abot","tools":[{"name":"abot_list","readOnly":true},{"name":"abot_show","readOnly":true},{"name":"abot_runs","readOnly":true},{"name":"abot_logs","readOnly":true}]}}'
-[ "$(abot manifest --json)" = "$expected" ]
+# Separate commands, so a nonzero exit stops the script.
+abot --version > version
+printf 'abot %s\n' "$version" | cmp - version
+printf '%s\n' '{"name":"abot","version":"'$version'","mcp":{"server":"abot","tools":[{"name":"abot_list","readOnly":true},{"name":"abot_show","readOnly":true},{"name":"abot_runs","readOnly":true},{"name":"abot_logs","readOnly":true}]}}' > expected
+abot manifest --json > manifest
+cmp expected manifest
 cat > .abot/bots/smoke.toml <<'TOML'
 schema = 1
 id = "smoke"
@@ -40,7 +43,8 @@ TOML
 abot validate smoke > validation
 fingerprint=$(sed -n 's/^{"fingerprint":"\([a-f0-9]*\)"}$/\1/p' validation)
 [ "${#fingerprint}" -eq 64 ]
-[ "$(abot enable smoke --confirm "$fingerprint")" = '{"enabled":true}' ]
+abot enable smoke --confirm "$fingerprint" > enabled
+printf '%s\n' '{"enabled":true}' | cmp - enabled
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | abot mcp > response
 grep -Fq '"tools":[' response
 grep -Fq '"name":"abot_list"' response
