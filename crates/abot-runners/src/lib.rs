@@ -114,7 +114,9 @@ impl Config {
         if pii && (!profile.on_prem || !ip.is_loopback()) {
             return Err(Error::PiiRequiresOnPrem);
         }
-        if !allowed_address(ip) || profile.model.trim().is_empty() {
+        // A request URL cannot carry an IPv6 zone.
+        let zoned = matches!(profile.address, SocketAddr::V6(v6) if v6.scope_id() != 0);
+        if !allowed_address(ip) || zoned || profile.model.trim().is_empty() {
             return Err(Error::InvalidProfile);
         }
         if !ip.is_loopback() && profile.key_file.is_none() {
@@ -379,7 +381,12 @@ mod tests {
                 );
             }
         }
-        for name in ["localhost:8080", "gateway.invalid:8080", "10.0.0.10"] {
+        for name in [
+            "localhost:8080",
+            "gateway.invalid:8080",
+            "10.0.0.10",
+            "[fd00::1%4]:8080",
+        ] {
             assert_eq!(
                 chat(name, true, true, false).err(),
                 Some(Error::InvalidProfile),

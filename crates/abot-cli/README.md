@@ -29,9 +29,9 @@ on_prem = true
 key_file = "/absolute/path/to/key"
 ```
 
-- `address` must be a literal IP address and port. Only loopback, private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique local (`fc00::/7`) addresses are accepted. An IPv4-mapped IPv6 address is judged as its IPv4 address. Host names and all other addresses are refused, whatever `on_prem` says.
+- `address` must be a literal IP address and port. Only loopback, private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique local (`fc00::/7`) addresses are accepted. An IPv4-mapped IPv6 address is judged as its IPv4 address. Host names, IPv6 zones and all other addresses are refused, whatever `on_prem` says.
 - `key_file` is optional for loopback and required for any other address. It must be an absolute path to a regular file, not a link, that you own and that has no group or other permissions, for example mode `0600`. Without surrounding whitespace, it must hold 1 to 4096 visible ASCII characters. Keep it outside the bot workspace.
-- The runner reads the key just before the request and sends it as `Authorization: Bearer`. A reply that contains the key is refused as `invalid_output`.
+- The runner reads the key just before the request and sends it as `Authorization: Bearer`. A reply that contains the key is refused as `invalid_output`, so use a key that cannot occur in ordinary text.
 - A declaration with `pii = true` still requires a loopback address and `on_prem = true`. Any other address is refused with `pii_requires_on_prem`.
 - Transport is plain HTTP. Anyone on the network path can read the key and the input unless your network encrypts that traffic.
 
