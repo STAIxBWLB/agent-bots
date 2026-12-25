@@ -365,6 +365,84 @@ fn t2_mcp_only_projects_safe_read_fields() {
     f.launches(2);
 }
 
+#[test]
+fn failed_runs_show_the_same_recovery_in_list_and_detail() {
+    let f = Fixture::new();
+    let runs = f.root().join(".abot/state/runs");
+    fs::create_dir_all(&runs).unwrap();
+    // Listings need receipts only.
+    for name in [".abot/bots/brief.toml", "inputs/item", "SKILL.md"] {
+        fs::remove_file(f.root().join(name)).unwrap();
+    }
+    let cases = [
+        (
+            json!({"status":"failed","reason":"interrupted","paused":true}),
+            json!({"interrupted":true,"paused":true}),
+        ),
+        (
+            json!({"status":"failed","reason":"interrupted","paused":false}),
+            json!({"interrupted":true,"paused":false}),
+        ),
+        (
+            json!({"status":"failed","reason":"timeout","paused":false}),
+            json!({"interrupted":false,"paused":false}),
+        ),
+        (
+            json!({"status":"failed","paused":true}),
+            json!({"interrupted":null,"paused":true}),
+        ),
+        (
+            json!({"status":"failed","reason":"interrupted /tmp/REASON_MARKER","paused":true}),
+            json!({"interrupted":null,"paused":true}),
+        ),
+        (
+            json!({"status":"failed","reason":"interrupted"}),
+            json!({"interrupted":true,"paused":null}),
+        ),
+        (json!({"status":"success"}), Value::Null),
+        (json!({"status":"skipped","reason":"paused"}), Value::Null),
+    ];
+    for (i, (receipt, _)) in cases.iter().enumerate() {
+        let mut receipt = receipt.clone();
+        receipt["bot"] = json!("brief");
+        receipt["at"] = json!(i);
+        receipt["elapsed_ms"] = json!(1);
+        fs::write(runs.join(format!("{i}.json")), receipt.to_string()).unwrap();
+    }
+    let snapshot = || {
+        let mut files: Vec<_> = fs::read_dir(&runs)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                (fs::read(&path).unwrap(), modified, path)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = snapshot();
+
+    // Fixture::mcp also rejects any output that contains a marker.
+    let list = f.mcp(vec![tool("abot_runs", json!({}))]);
+    let rows = list[0]["result"]["structuredContent"]["runs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), cases.len());
+    for (row, (receipt, expected)) in rows.iter().rev().zip(&cases) {
+        let detail = f.mcp(vec![tool("abot_logs", json!({"run_id":row["run_id"]}))]);
+        let detail = &detail[0]["result"]["structuredContent"];
+        for view in [row, detail] {
+            assert_eq!(view["status"], receipt["status"], "{view}");
+            let recovery = (!expected.is_null()).then_some(expected);
+            assert_eq!(view.get("recovery"), recovery, "{view}");
+        }
+    }
+    assert_eq!(snapshot(), before);
+    assert!(!f.root().join(".abot/state/brief.json").exists());
+    f.launches(0);
+}
+
 struct Count(Cell<u32>);
 impl Runner for Count {
     fn complete(&self, _: Request<'_>) -> Result<String> {

@@ -66,20 +66,32 @@ pub(super) fn hash(value: &str) -> bool {
 }
 
 impl Run {
+    fn known_reason(&self) -> Option<&str> {
+        self.reason.as_deref().filter(|reason| {
+            matches!(
+                *reason,
+                "quota" | "cooldown" | "paused" | "disabled" | "unchanged" | "empty"
+            ) || serde_json::from_value::<Error>(json!(reason)).is_ok()
+        })
+    }
+
+    // Null means the receipt does not say. Never add the raw reason here.
+    fn recovery(&self) -> Value {
+        let interrupted = self.known_reason().map(|reason| reason == "interrupted");
+        json!({"interrupted":interrupted,"paused":self.paused})
+    }
+
     fn project(&self, run_id: &str, detail: bool) -> Value {
         let mut view = json!({"run_id":run_id,"bot":self.bot,"at":self.at,"status":self.status});
+        if self.status == "failed" {
+            view["recovery"] = self.recovery();
+        }
         if detail {
             view["elapsed_ms"] = json!(self.elapsed_ms);
             view["paused"] = json!(self.paused);
             view["artifact_sha256"] = json!(self.artifact_sha256.as_deref().filter(|s| hash(s)));
-            if let Some(reason) = &self.reason {
-                let known = matches!(
-                    reason.as_str(),
-                    "quota" | "cooldown" | "paused" | "disabled" | "unchanged" | "empty"
-                ) || serde_json::from_value::<Error>(json!(reason)).is_ok();
-                if known {
-                    view["reason"] = json!(reason);
-                }
+            if let Some(reason) = self.known_reason() {
+                view["reason"] = json!(reason);
             }
         }
         view
