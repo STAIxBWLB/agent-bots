@@ -44,7 +44,12 @@ fn next_step(error: Error) -> &'static str {
         Error::SkillUnavailable => "Check that askill resolve returns a readable skill file.",
         Error::Interrupted => "Run interrupted by a signal. Check bot status before retrying.",
         Error::Timeout => "Check the skill resolver and runner response time against timeout_sec.",
-        Error::ChatFailed => "Check the configured loopback stub and its HTTP status.",
+        Error::ChatFailed => {
+            "Check that the chat endpoint in the suite profile is reachable, accepts the credential and returns a success status."
+        }
+        Error::CredentialUnavailable => {
+            "The key file is missing, unsafe or malformed. Set key_file in the suite profile to the absolute path of a regular file, not a link, that you own with mode 0600 and that holds 1 to 4096 visible ASCII characters."
+        }
         Error::InvalidOutput => "Check the runner response format and nonempty text output.",
         Error::OutputTooLarge => "Reduce the response to fit the wire and artifact limits.",
     }

@@ -19,9 +19,25 @@ model = "synthetic"
 on_prem = true
 ```
 
+To reach a chat endpoint on a private network, use its address and add a key file. The values below are synthetic.
+
+```toml
+[profiles.batch]
+address = "10.0.0.10:8080"
+model = "synthetic"
+on_prem = true
+key_file = "/absolute/path/to/key"
+```
+
+- `address` must be a literal IP address and port. Only loopback, private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique local (`fc00::/7`) addresses are accepted. An IPv4-mapped IPv6 address is judged as its IPv4 address. Host names and all other addresses are refused, whatever `on_prem` says.
+- `key_file` is optional for loopback and required for any other address. It must be an absolute path to a regular file, not a link, that you own and that has no group or other permissions, for example mode `0600`. Without surrounding whitespace, it must hold 1 to 4096 visible ASCII characters. Keep it outside the bot workspace.
+- The runner reads the key just before the request and sends it as `Authorization: Bearer`. A reply that contains the key is refused as `invalid_output`.
+- A declaration with `pii = true` still requires a loopback address and `on_prem = true`. Any other address is refused with `pii_requires_on_prem`.
+- Transport is plain HTTP. Anyone on the network path can read the key and the input unless your network encrypts that traffic.
+
 Run `abot validate brief`, inspect the declaration, then use its SHA-256 with `abot enable brief --confirm <fingerprint>` and execute `abot run brief` from that workspace. All commands emit JSON. Reconfirm after any byte change or to resume a paused bot. Reconfirmation preserves quotas and cooldowns.
 
-- The runner sends one POST to `/v1/chat/completions`. The stub returns one assistant message with string content and `finish_reason` set to `stop`. No redirects, proxies, retries or tools.
+- The runner sends one POST to `/v1/chat/completions`. The endpoint returns one assistant message with string content and `finish_reason` set to `stop`. No redirects, proxies, retries or tools.
 - Read roots are workspace-relative files or directories. The checkpoint covers the sorted JSON map of paths to contents (1 MiB, up to 1024 entries). Read and write roots must not overlap. Hidden components, links and names containing a colon or backslash are refused. Finding one of these in an input directory pauses the bot until you remove the offending entry and reconfirm.
 - Report, draft and propose modes replace `<write_paths[0]>/<id>.md` with nonempty UTF-8 text up to 256 KiB. Observe requires empty write paths and emits only a receipt. The runner cannot choose a destination.
 - A run reserves quota before invoking the adapter. Daily limits reset at UTC midnight. Exit 0 covers success and recorded skips, 1 covers refusal or failure, 2 indicates usage errors and 75 indicates lock contention.

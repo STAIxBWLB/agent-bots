@@ -1,14 +1,17 @@
-//! Offline runners for loopback chat and isolated synthetic hosts.
+//! Runners for loopback or private-network chat and isolated synthetic hosts.
 mod headless;
 mod process;
 use abot_core::{Error, MAX_INPUT, Request, Result, Runner};
 use reqwest::blocking::Client;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use rustix::fs::OFlags;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -35,6 +38,51 @@ struct Profile {
     address: SocketAddr,
     model: String,
     on_prem: bool,
+    key_file: Option<PathBuf>,
+}
+
+// Expects a canonical address, so IPv4-mapped IPv6 is judged as IPv4.
+fn allowed_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    }
+}
+
+fn private_to(user: u32, owner: u32, mode: u32) -> bool {
+    owner == user && mode & 0o077 == 0
+}
+
+// Every cause maps to one error, so no path or content can reach a diagnostic.
+fn read_key(path: &Path) -> Result<String> {
+    const MAX_KEY: usize = 4096;
+    let read = || -> std::io::Result<Vec<u8>> {
+        // Refuse a link while opening, and never wait for a FIFO writer.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(path)?;
+        let meta = file.metadata()?;
+        let user = rustix::process::geteuid().as_raw();
+        if !meta.is_file() || !private_to(user, meta.uid(), meta.mode()) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_INPUT as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    if !path.is_absolute() {
+        return Err(Error::CredentialUnavailable);
+    }
+    let bytes = read().map_err(|_| Error::CredentialUnavailable)?;
+    let key = bytes.trim_ascii();
+    if bytes.len() > MAX_INPUT
+        || !(1..=MAX_KEY).contains(&key.len())
+        || !key.iter().all(u8::is_ascii_graphic)
+    {
+        return Err(Error::CredentialUnavailable);
+    }
+    String::from_utf8(key.to_vec()).map_err(|_| Error::CredentialUnavailable)
 }
 
 fn limited_text(path: &Path) -> std::io::Result<String> {
@@ -61,11 +109,16 @@ impl OfflineRunner {
 impl Config {
     fn chat(&mut self, kind: &str, pii: bool) -> Result<Profile> {
         let profile = self.profiles.remove(kind).ok_or(Error::InvalidProfile)?;
-        if pii && (!profile.on_prem || !profile.address.ip().is_loopback()) {
+        let ip = profile.address.ip().to_canonical();
+        // on_prem is only the profile's claim, so private input stays on loopback.
+        if pii && (!profile.on_prem || !ip.is_loopback()) {
             return Err(Error::PiiRequiresOnPrem);
         }
-        if !profile.address.ip().is_loopback() || profile.model.trim().is_empty() {
+        if !allowed_address(ip) || profile.model.trim().is_empty() {
             return Err(Error::InvalidProfile);
+        }
+        if !ip.is_loopback() && profile.key_file.is_none() {
+            return Err(Error::CredentialUnavailable);
         }
         Ok(profile)
     }
@@ -157,7 +210,8 @@ impl Runner for OfflineRunner {
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| Error::ChatFailed)?;
-        let response = client
+        let key = profile.key_file.as_deref().map(read_key).transpose()?;
+        let mut post = client
             .post(format!("http://{}/v1/chat/completions", profile.address))
             .json(&json!({
                 "model": profile.model,
@@ -165,16 +219,20 @@ impl Runner for OfflineRunner {
                     {"role":"system", "content":skill},
                     {"role":"user", "content":format!("{}\n{}", request.task, request.input)}
                 ]
-            }))
-            .timeout(remaining()?)
-            .send()
-            .map_err(|e| {
-                if e.is_timeout() {
-                    Error::Timeout
-                } else {
-                    Error::ChatFailed
-                }
-            })?;
+            }));
+        if let Some(key) = &key {
+            let mut value = HeaderValue::try_from(format!("Bearer {key}"))
+                .map_err(|_| Error::CredentialUnavailable)?;
+            value.set_sensitive(true);
+            post = post.header(AUTHORIZATION, value);
+        }
+        let response = post.timeout(remaining()?).send().map_err(|e| {
+            if e.is_timeout() {
+                Error::Timeout
+            } else {
+                Error::ChatFailed
+            }
+        })?;
         if !response.status().is_success() {
             return Err(Error::ChatFailed);
         }
@@ -205,6 +263,152 @@ impl Runner for OfflineRunner {
         {
             return Err(Error::InvalidOutput);
         }
+        // An endpoint that echoes the credential must not get it into an artifact.
+        if key.is_some_and(|key| message.content.contains(&key)) {
+            return Err(Error::InvalidOutput);
+        }
         Ok(message.content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(address: &str, on_prem: bool, key: bool, pii: bool) -> Result<Profile> {
+        let key = if key {
+            "key_file = '/synthetic/key'"
+        } else {
+            ""
+        };
+        let text = format!(
+            "[profiles.batch]\naddress = '{address}'\nmodel = 'synthetic'\non_prem = {on_prem}\n{key}"
+        );
+        toml::from_str::<Config>(&text)
+            .map_err(|_| Error::InvalidProfile)?
+            .chat("batch", pii)
+    }
+
+    const LOOPBACK: [&str; 5] = [
+        "127.0.0.0",
+        "127.0.0.1",
+        "127.255.255.255",
+        "::1",
+        "::ffff:127.0.0.1",
+    ];
+    const PRIVATE: [&str; 12] = [
+        "10.0.0.0",
+        "10.255.255.255",
+        "172.16.0.0",
+        "172.31.255.255",
+        "192.168.0.0",
+        "192.168.255.255",
+        "fc00::",
+        "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "::ffff:10.0.0.0",
+        "::ffff:10.255.255.255",
+        "::ffff:172.31.255.255",
+        "::ffff:192.168.0.0",
+    ];
+    const REFUSED: [&str; 33] = [
+        // Just outside each accepted range.
+        "126.255.255.255",
+        "128.0.0.0",
+        "9.255.255.255",
+        "11.0.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.167.255.255",
+        "192.169.0.0",
+        "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "fe00::",
+        "::2",
+        "::ffff:126.255.255.255",
+        "::ffff:128.0.0.0",
+        "::ffff:9.255.255.255",
+        "::ffff:11.0.0.0",
+        "::ffff:172.15.255.255",
+        "::ffff:172.32.0.0",
+        "::ffff:192.167.255.255",
+        "::ffff:192.169.0.0",
+        // Public, unspecified, link-local, multicast, broadcast and shared.
+        "203.0.113.1",
+        "2001:db8::1",
+        "::ffff:203.0.113.1",
+        "0.0.0.0",
+        "::",
+        "::ffff:0.0.0.0",
+        "169.254.0.1",
+        "::ffff:169.254.0.1",
+        "fe80::1",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+        "100.64.0.1",
+        // IPv4-compatible, not IPv4-mapped.
+        "::10.0.0.1",
+    ];
+
+    fn socket(ip: &str) -> String {
+        SocketAddr::new(ip.parse().unwrap(), 8080).to_string()
+    }
+
+    #[test]
+    fn address_policy_table() {
+        for ip in LOOPBACK {
+            for pii in [false, true] {
+                assert!(chat(&socket(ip), true, false, pii).is_ok(), "{ip}");
+            }
+        }
+        for ip in PRIVATE {
+            for on_prem in [false, true] {
+                assert!(chat(&socket(ip), on_prem, true, false).is_ok(), "{ip}");
+                assert_eq!(
+                    chat(&socket(ip), on_prem, false, false).err(),
+                    Some(Error::CredentialUnavailable),
+                    "{ip}"
+                );
+            }
+        }
+        for ip in REFUSED {
+            for on_prem in [false, true] {
+                assert_eq!(
+                    chat(&socket(ip), on_prem, true, false).err(),
+                    Some(Error::InvalidProfile),
+                    "{ip}"
+                );
+            }
+        }
+        for name in ["localhost:8080", "gateway.invalid:8080", "10.0.0.10"] {
+            assert_eq!(
+                chat(name, true, true, false).err(),
+                Some(Error::InvalidProfile),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_input_stays_on_loopback() {
+        for ip in PRIVATE.iter().chain(&REFUSED) {
+            for on_prem in [false, true] {
+                assert_eq!(
+                    chat(&socket(ip), on_prem, true, true).err(),
+                    Some(Error::PiiRequiresOnPrem),
+                    "{ip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_file_needs_the_owner_and_no_shared_bits() {
+        assert!(private_to(501, 501, 0o100600));
+        assert!(private_to(501, 501, 0o100400));
+        assert!(!private_to(501, 0, 0o100600));
+        assert!(!private_to(0, 501, 0o100600));
+        for bit in 0..6 {
+            assert!(!private_to(501, 501, 0o100600 | 1 << bit));
+        }
     }
 }
