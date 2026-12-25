@@ -79,7 +79,7 @@ Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. Use `to
 | --- | --- | --- |
 | `abot_list` | None | Valid bot IDs |
 | `abot_show` | `id` | Enablement, confirmation, pause and attempt counters |
-| `abot_runs` | Optional `id` | Latest 100 receipts with opaque run IDs, bot IDs, times and outcomes |
-| `abot_logs` | `run_id` from `abot_runs` | Timing, known reason, pause state and artifact hash where available |
+| `abot_runs` | Optional `id` | Latest 100 receipts with opaque run IDs, bot IDs, times and outcomes. Failed runs add `recovery` with `interrupted` and `paused`, each `true`, `false` or `null` when unknown. `paused` is the state recorded for that run. `abot_show` reports the current state. |
+| `abot_logs` | `run_id` from `abot_runs` | Timing, known reason, pause state and artifact hash where available. Failed runs have the same `recovery` as in `abot_runs`. |
 
 The server projects metadata only. It never reads artifact bodies or runner profiles for these queries.
