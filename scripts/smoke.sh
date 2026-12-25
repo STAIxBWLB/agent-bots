@@ -12,9 +12,8 @@ abot() {
   env -i HOME="$work/home" PATH="$work/bin" "$binary" "$@"
 }
 [ "$(abot --version)" = "abot $version" ]
-abot manifest --json > "$work/manifest"
-grep -Fq "{\"name\":\"abot\",\"version\":\"$version\",\"mcp\":{\"server\":\"abot\",\"tools\":[" "$work/manifest"
-grep -Fq '{"name":"abot_list","readOnly":true}' "$work/manifest"
+expected='{"name":"abot","version":"'$version'","mcp":{"server":"abot","tools":[{"name":"abot_list","readOnly":true},{"name":"abot_show","readOnly":true},{"name":"abot_runs","readOnly":true},{"name":"abot_logs","readOnly":true}]}}'
+[ "$(abot manifest --json)" = "$expected" ]
 cat > .abot/bots/smoke.toml <<'TOML'
 schema = 1
 id = "smoke"
