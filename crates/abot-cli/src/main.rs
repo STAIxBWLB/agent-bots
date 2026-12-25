@@ -73,10 +73,10 @@ fn execute(args: &[&str]) -> Result<u8> {
         writeln!(io::stdout().lock(), "{}", manifest())?;
         return Ok(0);
     }
-    let args = args.strip_suffix(&["--json"]).unwrap_or(args);
-    if args.first() == Some(&"manifest") {
+    if args.iter().find(|arg| **arg != "--json") == Some(&"manifest") {
         return usage();
     }
+    let args = args.strip_suffix(&["--json"]).unwrap_or(args);
     let root = env::current_dir()?;
     match args {
         ["--version"] => writeln!(io::stdout().lock(), "abot {}", env!("CARGO_PKG_VERSION"))?,

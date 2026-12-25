@@ -15,12 +15,13 @@ const EXPECTED: &str = concat!(
     r#"{"name":"abot_logs","readOnly":true}]}}"#,
     "\n"
 );
-const MALFORMED: [&[&str]; 5] = [
+const MALFORMED: [&[&str]; 6] = [
     &["manifest"],
     &["manifest", "--json", "extra"],
     &["manifest", "extra", "--json"],
     &["manifest", "--json", "--json"],
     &["--json", "manifest"],
+    &["--json", "manifest", "--json"],
 ];
 
 fn abot(dir: &Path, args: &[&str]) -> Output {
@@ -116,8 +117,8 @@ fn malformed_forms_print_usage_only() {
 }
 
 #[test]
-fn malformed_manifest_forms_print_usage_from_a_removed_directory() {
-    for args in MALFORMED.iter().filter(|args| args[0] == "manifest") {
+fn malformed_forms_print_usage_from_a_removed_directory() {
+    for args in MALFORMED {
         assert_usage(&abot_in_removed_dir(args), args);
     }
 }
