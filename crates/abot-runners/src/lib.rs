@@ -110,8 +110,8 @@ impl Config {
     fn chat(&mut self, kind: &str, pii: bool) -> Result<Profile> {
         let profile = self.profiles.remove(kind).ok_or(Error::InvalidProfile)?;
         let ip = profile.address.ip().to_canonical();
-        // on_prem is only the profile's claim, so private input stays on loopback.
-        if pii && (!profile.on_prem || !ip.is_loopback()) {
+        // on_prem is the owner's claim. It never widens the address policy below.
+        if pii && !profile.on_prem {
             return Err(Error::PiiRequiresOnPrem);
         }
         // A request URL cannot carry an IPv6 zone. Zone 0 means none, so dropping it is safe.
@@ -397,15 +397,28 @@ mod tests {
     }
 
     #[test]
-    fn private_input_stays_on_loopback() {
-        for ip in PRIVATE.iter().chain(&REFUSED) {
-            for on_prem in [false, true] {
-                assert_eq!(
-                    chat(&socket(ip), on_prem, true, true).err(),
-                    Some(Error::PiiRequiresOnPrem),
-                    "{ip}"
-                );
-            }
+    fn private_input_needs_on_prem_and_an_allowed_address() {
+        for ip in LOOPBACK.iter().chain(&PRIVATE).chain(&REFUSED) {
+            assert_eq!(
+                chat(&socket(ip), false, true, true).err(),
+                Some(Error::PiiRequiresOnPrem),
+                "{ip}"
+            );
+        }
+        for ip in PRIVATE {
+            assert!(chat(&socket(ip), true, true, true).is_ok(), "{ip}");
+            assert_eq!(
+                chat(&socket(ip), true, false, true).err(),
+                Some(Error::CredentialUnavailable),
+                "{ip}"
+            );
+        }
+        for ip in REFUSED {
+            assert_eq!(
+                chat(&socket(ip), true, true, true).err(),
+                Some(Error::InvalidProfile),
+                "{ip}"
+            );
         }
     }
 

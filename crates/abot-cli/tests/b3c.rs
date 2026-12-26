@@ -113,13 +113,17 @@ impl Fixture {
     }
 
     fn profile(&self, address: &str, key: Option<&Path>) {
+        self.profile_on_prem(address, key, true);
+    }
+
+    fn profile_on_prem(&self, address: &str, key: Option<&Path>, on_prem: bool) {
         let key = key.map_or(String::new(), |key| {
             format!("key_file = '{}'", key.display())
         });
         fs::write(
             self.private.path().join("suite/abot/config.toml"),
             format!(
-                "[profiles.batch]\naddress = '{address}'\nmodel = 'synthetic'\non_prem = true\n{key}\n"
+                "[profiles.batch]\naddress = '{address}'\nmodel = 'synthetic'\non_prem = {on_prem}\n{key}\n"
             ),
         )
         .unwrap();
@@ -445,12 +449,16 @@ fn addresses_are_refused_before_resolution_or_connection() {
     f.refused("credential_unavailable");
     assert_eq!(f.resolver_calls(), 0);
 
-    // Private input stays on loopback even with on_prem = true and a valid key.
+    // Private input. A complete private profile would dial, so a unit test covers it.
     f.declare(true);
-    for address in [private, format!("[::ffff:10.0.0.10]:{port}")] {
-        f.profile(&address, Some(&f.key_path()));
+    for address in [&private, &format!("[::ffff:10.0.0.10]:{port}")] {
+        f.profile_on_prem(address, Some(&f.key_path()), false);
         f.refused("pii_requires_on_prem");
+        f.profile(address, None);
+        f.refused("credential_unavailable");
     }
+    f.profile(&format!("203.0.113.1:{port}"), Some(&f.key_path()));
+    f.refused("invalid_profile");
     assert_eq!(f.resolver_calls(), 0);
 
     f.profile(&f.address(), Some(&f.key_path()));

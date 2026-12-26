@@ -20,7 +20,7 @@ fn next_step(error: Error) -> &'static str {
             "Review the declaration, run abot validate and confirm its fingerprint with abot enable."
         }
         Error::PiiRequiresOnPrem => {
-            "Private input needs a profile for this run kind with on_prem = true. A chat profile also needs a loopback address."
+            "Private input needs a profile for this run kind with on_prem = true. Set it only if the endpoint and every model behind it are on premises."
         }
         Error::AttributionRequired => {
             "Check the native attribution marker for the selected fixture host."
