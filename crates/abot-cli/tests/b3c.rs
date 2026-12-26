@@ -492,4 +492,11 @@ fn diagnostics_name_the_next_step() {
         text.contains("credential") && !text.contains("stub"),
         "{text}"
     );
+    f.declare(true);
+    f.profile_on_prem(&f.address(), Some(&f.key_path()), false);
+    let text = next(wait(f.start()));
+    for part in ["on_prem = true", "every model behind it"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("loopback"), "{text}");
 }
