@@ -12,7 +12,7 @@ In the download directory, set the tag and target to match your files. This exam
 
 ```sh
 set -eu
-tag=v0.2.0
+tag=v0.2.1
 target=aarch64-apple-darwin
 stem="abot-${tag}-${target}"
 if command -v sha256sum >/dev/null; then
