@@ -22,6 +22,8 @@ pub enum Error {
     ForbiddenTools,
     ConfirmationRequired,
     PiiRequiresOnPrem,
+    PrivateInputUnsupported,
+    HostVersionMismatch,
     InvalidProfile,
     Busy,
     StateUnavailable,
@@ -127,7 +129,7 @@ impl Declaration {
         let a = &self.access;
         let l = &self.limits;
         let agent = self.run.runner == "agent";
-        if a.allow_cmds.iter().any(|cmd| !agent || cmd != "atask list") {
+        if !a.allow_cmds.is_empty() {
             return Err(Error::ForbiddenCommands);
         }
         if a.mcp_tools

@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 bin=${0%/*}
+if test "$1" = --version; then
+    test "$#" = 1
+    test -z "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_BASE_URL-}${TEST_SECRET-}${CLAUDECODE-}${HOME-}"
+    : > "$bin/probed"
+    echo '2.1.358 (Claude Code)'
+    exit
+fi
 printf '%s|%s|%s\n' "$$" "$HOME" "$6" >> "$bin/launches"
 test "$HOME" = "$TMPDIR"
 test "$PWD" -ef "$HOME"

@@ -4,7 +4,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
@@ -19,7 +21,17 @@ enum Host {
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     host: Host,
-    on_prem: bool,
+    #[serde(rename = "on_prem")]
+    _on_prem: bool,
+    // Validate host-specific settings after checking the attribution marker.
+    #[serde(default)]
+    binary: PathBuf,
+    #[serde(default)]
+    version: String,
+    address: Option<SocketAddr>,
+    #[serde(default)]
+    model: String,
+    key_file: Option<PathBuf>,
     #[serde(default)]
     attribution: HashMap<String, String>,
 }
@@ -46,29 +58,61 @@ impl Profile {
         Ok((key, value))
     }
 
+    fn binary(&self) -> Result<PathBuf> {
+        if !self.binary.is_absolute() {
+            return Err(Error::InvalidProfile);
+        }
+        let path = self
+            .binary
+            .canonicalize()
+            .map_err(|_| Error::InvalidProfile)?;
+        let meta = path.symlink_metadata().map_err(|_| Error::InvalidProfile)?;
+        let user = rustix::process::geteuid().as_raw();
+        if !meta.is_file()
+            || (meta.uid() != user && meta.uid() != 0)
+            || meta.mode() & 0o022 != 0
+            || meta.mode() & 0o111 == 0
+        {
+            return Err(Error::InvalidProfile);
+        }
+        Ok(path)
+    }
+
     pub(super) fn complete(
         &self,
-        fixtures: &Path,
         agent: &Agent<'_>,
         request: &Request<'_>,
         start: Instant,
     ) -> Result<String> {
-        if request.pii && !self.on_prem {
-            return Err(Error::PiiRequiresOnPrem);
+        if request.pii {
+            return Err(Error::PrivateInputUnsupported);
         }
         let (key, value) = self.marker()?;
-        let (binary, config_arg) = match self.host {
-            Host::Claude => ("fake-claude", "--settings"),
-            Host::Codex => ("fake-codex", "--config"),
-        };
-        let dir = fixtures.canonicalize().map_err(|_| Error::InvalidProfile)?;
-        let executable = dir.join(binary);
-        if !executable.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if matches!(self.host, Host::Codex)
+            || !self.address.is_some_and(super::allowed_address)
+            || self.model.trim().is_empty()
+            || self.model.starts_with('-')
+            || self.version.is_empty()
+            || self.version.chars().any(char::is_whitespace)
+        {
             return Err(Error::InvalidProfile);
         }
         let deadline = start + request.timeout;
         let skill = super::resolve(request.skill, deadline, Some((key, value)), request.lock)?;
+        let executable = self.binary()?;
         let home = request.private_dir;
+        let mut probe = Command::new(&executable);
+        probe.env_clear().current_dir(home).arg("--version");
+        let version = super::process::capture(&mut probe, deadline, 4096, request.lock)?;
+        if version.trim_ascii_end() != format!("{} (Claude Code)", self.version).as_bytes() {
+            return Err(Error::HostVersionMismatch);
+        }
+        let _token = super::read_key(
+            self.key_file
+                .as_deref()
+                .ok_or(Error::CredentialUnavailable)?,
+        )?;
+        let config_arg = "--settings";
         let config = json!({"mcp_tools": agent.tools, "allow_cmds": agent.commands});
         fs::write(home.join("host.json"), config.to_string())?;
         let input = json!({"skill":skill,"task":request.task,"input":request.input});

@@ -1,3 +1,4 @@
+mod fixtures;
 use abot_core::Bot;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 use serde_json::Value;
@@ -20,7 +21,7 @@ task = "PROMPT_MARKER"
 [run]
 runner = "agent"
 kind = "batch"
-pii = true
+pii = false
 [skills]
 use = ["synthetic"]
 [access]
@@ -37,6 +38,12 @@ pause_after_failures = 2
 const HOST: &str = r#"#!/bin/sh
 set -eu
 dir=${0%/*}
+if test "$1" = --version; then
+    test "$#" = 1
+    test -z "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_BASE_URL-}${TEST_SECRET-}${CLAUDECODE-}${HOME-}"
+    echo '2.1.358 (Claude Code)'
+    exit
+fi
 : > "$dir/launched"
 if test -f "$dir/retry"; then
     echo '{"status":"done","text":"RESPONSE_MARKER"}'
@@ -96,26 +103,19 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     command
 }
 
-fn agent(root: &Path, host: &str, resolver: bool) -> Command {
+fn agent(root: &Path, resolver: bool) -> Command {
     let bin = root.join("suite/abot/fixtures");
-    let marker = if host == "claude" {
-        "CLAUDECODE = '1'"
-    } else {
-        "CODEX_THREAD_ID = 'synthetic'"
-    };
-    let profile = format!(
-        "[agents.batch]\nhost = '{host}'\non_prem = true\n[agents.batch.attribution]\n{marker}\n"
-    );
+    let profile = fixtures::profile(root, "claude", "CLAUDECODE = '1'", true);
     let command = setup(root, SPEC, &profile, resolver);
-    executable(&bin.join(format!("fake-{host}")), HOST);
+    executable(&bin.join("fake-claude"), HOST);
     command
 }
 
-fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: bool) {
+fn run_case(signal: Signal, group: bool, closed: bool, resolver: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let bin = root.join("suite/abot/fixtures");
-    let mut command = agent(&root, host, resolver);
+    let mut command = agent(&root, resolver);
     if closed {
         fs::write(bin.join("closed"), "").unwrap();
     }
@@ -196,15 +196,13 @@ fn interrupt(root: &Path, command: &mut Command, signal: Signal, group: bool) {
 
 #[test]
 fn interrupt_cleans_hosts_and_private_input_before_retry() {
-    for host in ["claude", "codex"] {
-        for (signal, group, closed) in [
-            (Signal::INT, true, false),
-            (Signal::TERM, true, false),
-            (Signal::TERM, false, true),
-            (Signal::HUP, false, false),
-        ] {
-            run_case(host, signal, group, closed, false);
-        }
+    for (signal, group, closed) in [
+        (Signal::INT, true, false),
+        (Signal::TERM, true, false),
+        (Signal::TERM, false, true),
+        (Signal::HUP, false, false),
+    ] {
+        run_case(signal, group, closed, false);
     }
 }
 
@@ -213,7 +211,7 @@ fn interrupt_with_closed_stdout_preserves_failure_and_guidance() {
     for close_stderr in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let (mut child, host) = start_ready(&root, &mut agent(&root, "claude", false));
+        let (mut child, host) = start_ready(&root, &mut agent(&root, false));
         drop(child.stdout.take().unwrap());
         if close_stderr {
             drop(child.stderr.take().unwrap());
@@ -234,7 +232,7 @@ fn interrupt_with_closed_stdout_preserves_failure_and_guidance() {
 
 #[test]
 fn interrupt_reaps_resolver_before_any_host_starts() {
-    run_case("codex", Signal::TERM, false, false, true);
+    run_case(Signal::TERM, false, false, true);
 }
 
 fn chat(root: &Path, resolver: bool) -> (Command, TcpListener) {
@@ -244,7 +242,9 @@ fn chat(root: &Path, resolver: bool) -> (Command, TcpListener) {
         "[profiles.batch]\naddress = '{}'\nmodel = 'synthetic'\non_prem = true\n",
         stub.local_addr().unwrap()
     );
-    let spec = SPEC.replace("runner = \"agent\"", "runner = \"chat\"");
+    let spec = SPEC
+        .replace("pii = false", "pii = true")
+        .replace("runner = \"agent\"", "runner = \"chat\"");
     (setup(root, &spec, &profile, resolver), stub)
 }
 

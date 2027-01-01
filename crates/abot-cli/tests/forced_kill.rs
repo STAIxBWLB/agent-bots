@@ -1,3 +1,4 @@
+mod fixtures;
 use abot_core::{Bot, status};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ task = "PROMPT_MARKER"
 [run]
 runner = "agent"
 kind = "batch"
-pii = true
+pii = false
 [skills]
 use = ["synthetic"]
 [access]
@@ -41,6 +42,12 @@ pause_after_failures = 2
 const HOST: &str = r#"#!/bin/sh
 set -eu
 dir=${0%/*}
+if test "$1" = --version; then
+    test "$#" = 1
+    test -z "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_BASE_URL-}${TEST_SECRET-}${CLAUDECODE-}${HOME-}"
+    echo '2.1.358 (Claude Code)'
+    exit
+fi
 read -r mode < "$dir/mode"
 case "$0" in
     */askill)
@@ -96,7 +103,7 @@ esac
 struct Fixture(TempDir, TempDir);
 
 impl Fixture {
-    fn new(host: &str, mode: &str, spec: &str) -> Self {
+    fn new(mode: &str, spec: &str) -> Self {
         let f = Self(tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let root = f.root();
         let bin = root.join(BIN);
@@ -105,16 +112,9 @@ impl Fixture {
         fs::write(root.join(DECL), spec).unwrap();
         fs::write(root.join("item"), "INPUT_MARKER").unwrap();
         fs::write(root.join("SKILL.md"), "SKILL_MARKER").unwrap();
-        let marker = if host == "claude" {
-            "CLAUDECODE = '1'"
-        } else {
-            "CODEX_THREAD_ID = 'synthetic'"
-        };
-        let profile = format!(
-            "[agents.batch]\nhost = '{host}'\non_prem = true\n[agents.batch.attribution]\n{marker}\n"
-        );
+        let profile = fixtures::profile(root, "claude", "CLAUDECODE = '1'", true);
         fs::write(root.join("suite/abot/config.toml"), profile).unwrap();
-        for name in ["askill", &format!("fake-{host}")] {
+        for name in ["askill", "fake-claude"] {
             let file = bin.join(name);
             fs::write(&file, HOST).unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
@@ -317,13 +317,8 @@ impl Drop for Running {
 
 #[test]
 fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
-    for (host, mode) in [
-        ("claude", "ignore"),
-        ("codex", "closed"),
-        ("claude", "fork"),
-        ("codex", "resolver"),
-    ] {
-        let f = Fixture::new(host, mode, SPEC);
+    for mode in ["ignore", "closed", "fork", "resolver"] {
+        let f = Fixture::new(mode, SPEC);
         let mut active = f.start();
         let home = f.home();
         assert_eq!(
@@ -354,7 +349,7 @@ fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
 
 #[test]
 fn t1_immediate_retry_never_overlaps_the_old_host_group() {
-    let f = Fixture::new("claude", "ignore", SPEC);
+    let f = Fixture::new("ignore", SPEC);
     let mut active = f.start();
     fs::write(
         f.root().join(BIN).join("previous"),
@@ -388,7 +383,7 @@ fn t1_normal_exits_reap_helpers_and_keep_private_data_local() {
         } else {
             SPEC.to_owned()
         };
-        let f = Fixture::new("codex", mode, &spec);
+        let f = Fixture::new(mode, &spec);
         let mut active = f.start();
         let home = f.home();
         f.private_status();
@@ -436,7 +431,7 @@ fn t2_cleanup_precedes_loading_and_confirming_the_declaration() {
         ("run", None, "bot_not_found"),
         ("enable", None, "bot_not_found"),
     ] {
-        let f = Fixture::new("claude", "ignore", SPEC);
+        let f = Fixture::new("ignore", SPEC);
         let old = f.bot();
         f.start().force();
         let saved = f.state();
@@ -466,7 +461,7 @@ fn t2_cleanup_precedes_loading_and_confirming_the_declaration() {
 
 #[test]
 fn t2_reject_foreign_or_unremovable_private_directories() {
-    let f = Fixture::new("codex", "ignore", SPEC);
+    let f = Fixture::new("ignore", SPEC);
     let root = f.root();
     f.start().force();
     let home = f.home();
@@ -538,7 +533,7 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
 #[test]
 fn t2_one_interruption_survives_repeated_recovery_and_replays_input() {
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
-    let f = Fixture::new("codex", "retry", &spec);
+    let f = Fixture::new("retry", &spec);
     assert_eq!(f.run(0)["status"], "success");
     let checkpoint = f.state()["checkpoint"].clone();
     fs::write(f.root().join("item"), "new input").unwrap();
@@ -576,7 +571,7 @@ fn t2_one_interruption_survives_repeated_recovery_and_replays_input() {
 
 #[test]
 fn t2_enable_records_prior_failures_before_reset() {
-    let f = Fixture::new("claude", "ignore", SPEC);
+    let f = Fixture::new("ignore", SPEC);
     let mut state = f.state();
     state["failures"] = json!(1);
     fs::write(f.root().join(STATE), state.to_string()).unwrap();
@@ -597,7 +592,7 @@ fn t2_killed_chat_resolver_counts_once_toward_quota() {
     let spec = SPEC
         .replace("\"agent\"", "\"chat\"")
         .replace("max_runs_per_day = 4", "max_runs_per_day = 1");
-    let f = Fixture::new("claude", "resolver", &spec);
+    let f = Fixture::new("resolver", &spec);
     let stub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     fs::write(
         f.root().join("suite/abot/config.toml"),
@@ -629,7 +624,7 @@ fn t2_killed_chat_resolver_counts_once_toward_quota() {
 
 #[test]
 fn t3_remove_only_the_interrupted_bots_staging_files() {
-    let f = Fixture::new("codex", "closed", SPEC);
+    let f = Fixture::new("closed", SPEC);
     f.start().force();
     let names = [
         "out/.brief.md.tmp",
@@ -653,7 +648,7 @@ fn t3_remove_only_the_interrupted_bots_staging_files() {
 
 #[test]
 fn t2_recover_after_workspace_move_and_temp_root_change() {
-    let f = Fixture::new("claude", "ignore", SPEC);
+    let f = Fixture::new("ignore", SPEC);
     f.start().force();
     let home = f.home();
     assert!(home.is_absolute() && home.join("input.json").exists());
@@ -679,7 +674,7 @@ fn t2_recover_after_workspace_move_and_temp_root_change() {
 #[test]
 fn t2_pending_path_violation_pauses_until_reconfirmed() {
     for name in ["out", DECL] {
-        let f = Fixture::new("codex", "ignore", SPEC);
+        let f = Fixture::new("ignore", SPEC);
         f.start().force();
         let original = f.state();
         let target = f.root().join(name);
@@ -711,7 +706,7 @@ fn t2_pending_path_violation_pauses_until_reconfirmed() {
 
 #[test]
 fn t2_replay_keeps_original_receipt_after_pause_limit_changes() {
-    let f = Fixture::new("claude", "ignore", SPEC);
+    let f = Fixture::new("ignore", SPEC);
     f.start().force();
     let reserved = f.state();
     f.enable(f.bot().fingerprint(), 0);
@@ -736,7 +731,6 @@ fn t2_replay_keeps_original_receipt_after_pause_limit_changes() {
 #[test]
 fn t2_path_violation_pauses_before_private_cleanup() {
     let f = Fixture::new(
-        "claude",
         "path_cleanup",
         &SPEC.replace("pause_after_failures = 2", "pause_after_failures = 4"),
     );
@@ -849,7 +843,7 @@ fn cleanup_case(failed: bool) {
         return;
     }
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
-    let f = Fixture::new("claude", if failed { "fail" } else { "normal" }, &spec);
+    let f = Fixture::new(if failed { "fail" } else { "normal" }, &spec);
     publish(&f, true, 1);
     let before = f.receipts();
     assert_eq!(before.len(), 1);
@@ -873,9 +867,9 @@ fn t19_ac2_cleanup_keeps_failure() {
 fn after_publication(failed: bool, enable: bool) {
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
     let f = if failed {
-        Fixture::new("codex", "fail", &spec)
+        Fixture::new("fail", &spec)
     } else {
-        Fixture::new("codex", "normal", SPEC)
+        Fixture::new("normal", SPEC)
     };
     if !failed {
         let mut state = f.state();
@@ -938,7 +932,7 @@ fn t19_ac3_enable_settles_before_reset() {
 
 #[test]
 fn t19_upgrade_does_not_guess_from_bot_and_second() {
-    let f = Fixture::new("codex", "normal", SPEC);
+    let f = Fixture::new("normal", SPEC);
     let reserved = publish(&f, false, 0);
     let dir = f.root().join(".abot/state/runs");
     let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
@@ -966,7 +960,7 @@ fn t19_upgrade_does_not_guess_from_bot_and_second() {
 
 #[test]
 fn t19_ac4_reject_mismatched_and_invalid_evidence_without_changes() {
-    let f = Fixture::new("claude", "retry", SPEC);
+    let f = Fixture::new("retry", SPEC);
     let mut state = f.state();
     let home = f.1.path().join("abot-brief-0123456789abcdef");
     state["private_dir"] = json!(home);
@@ -1022,7 +1016,7 @@ fn t19_ac5_receipt_path_violation_with_failed_cleanup_counts_once() {
     if is_root() {
         return;
     }
-    let f = Fixture::new("claude", "fail", SPEC);
+    let f = Fixture::new("fail", SPEC);
     let mut active = f.start();
     let mut reserved = f.state();
     let blocked = block_removal(&f);

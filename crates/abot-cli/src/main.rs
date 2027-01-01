@@ -22,11 +22,19 @@ fn next_step(error: Error) -> &'static str {
         Error::PiiRequiresOnPrem => {
             "Private input needs a profile for this run kind with on_prem = true. Set it only if the endpoint and every model behind it are on premises."
         }
-        Error::AttributionRequired => {
-            "Check the native attribution marker for the selected fixture host."
+        Error::PrivateInputUnsupported => {
+            "Agent hosts cannot process private input. Use an on-premises chat profile for private data."
         }
-        Error::AgentFailed => "Check the isolated fixture executable and its turn protocol.",
-        Error::TurnLimit => "Check the fixture turn count against max_turns.",
+        Error::HostVersionMismatch => {
+            "Check the installed host version against the profile. Run conformance checks before updating the pin."
+        }
+        Error::AttributionRequired => {
+            "Check the native attribution marker for the selected agent host."
+        }
+        Error::AgentFailed => {
+            "Check the host executable, gateway, credentials and tool permissions."
+        }
+        Error::TurnLimit => "Check the model request count against max_turns.",
         Error::InvalidProfile => {
             "Check the run kind and matching profile in the suite abot/config.toml."
         }
@@ -53,7 +61,7 @@ fn next_step(error: Error) -> &'static str {
             "The key file is missing, unsafe or malformed. Set key_file in the suite profile to the absolute path of a regular file, not a link, that you own with mode 0600 and that holds 1 to 4096 visible ASCII characters."
         }
         Error::InvalidOutput => {
-            "Check the runner response format and nonempty text output. A chat reply that contains the configured key is also refused."
+            "Check the runner response format and nonempty text output. A reply that contains the configured key is also refused."
         }
         Error::OutputTooLarge => "Reduce the response to fit the wire and artifact limits.",
     }
@@ -71,7 +79,7 @@ fn manifest() -> String {
 
 fn usage() -> Result<u8> {
     eprintln!(
-        "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | compare <id> --reference <file> --utc-offset <+HH:MM|-HH:MM> | mcp | manifest --json"
+        "usage: abot validate <id> | enable <id> --confirm <fingerprint> | run <id> [--json] | compare <id> --reference <file> --utc-offset <+HH:MM|-HH:MM> | mcp [--root <absolute-path>] | manifest --json"
     );
     Ok(2)
 }
@@ -90,6 +98,7 @@ fn execute(args: &[&str]) -> Result<u8> {
     match args {
         ["--version"] => writeln!(io::stdout().lock(), "abot {}", env!("CARGO_PKG_VERSION"))?,
         ["mcp"] => mcp::serve(&root)?,
+        ["mcp", "--root", dir] if Path::new(dir).is_absolute() => mcp::serve(Path::new(dir))?,
         ["validate", id] => {
             let bot = Bot::load(&root, id)?;
             println!("{}", json!({"fingerprint": bot.fingerprint()}));

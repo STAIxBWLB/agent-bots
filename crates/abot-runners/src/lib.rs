@@ -1,4 +1,4 @@
-//! Runners for loopback or private-network chat and isolated synthetic hosts.
+//! Runners for loopback or private-network chat and headless agent hosts.
 mod headless;
 mod process;
 use abot_core::{Error, MAX_INPUT, Request, Result, Runner};
@@ -41,9 +41,12 @@ struct Profile {
     key_file: Option<PathBuf>,
 }
 
-// Expects a canonical address, so IPv4-mapped IPv6 is judged as IPv4.
-fn allowed_address(ip: IpAddr) -> bool {
-    match ip {
+fn allowed_address(address: SocketAddr) -> bool {
+    // URLs cannot carry an IPv6 zone. Treat IPv4-mapped IPv6 as IPv4.
+    if matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+        return false;
+    }
+    match address.ip().to_canonical() {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
     }
@@ -109,17 +112,14 @@ impl OfflineRunner {
 impl Config {
     fn chat(&mut self, kind: &str, pii: bool) -> Result<Profile> {
         let profile = self.profiles.remove(kind).ok_or(Error::InvalidProfile)?;
-        let ip = profile.address.ip().to_canonical();
         // on_prem is the owner's claim. It never widens the address policy below.
         if pii && !profile.on_prem {
             return Err(Error::PiiRequiresOnPrem);
         }
-        // A request URL cannot carry an IPv6 zone. Zone 0 means none, so dropping it is safe.
-        let zoned = matches!(profile.address, SocketAddr::V6(v6) if v6.scope_id() != 0);
-        if !allowed_address(ip) || zoned || profile.model.trim().is_empty() {
+        if !allowed_address(profile.address) || profile.model.trim().is_empty() {
             return Err(Error::InvalidProfile);
         }
-        if !ip.is_loopback() && profile.key_file.is_none() {
+        if !profile.address.ip().to_canonical().is_loopback() && profile.key_file.is_none() {
             return Err(Error::CredentialUnavailable);
         }
         Ok(profile)
@@ -194,12 +194,7 @@ impl Runner for OfflineRunner {
                 .agents
                 .remove(request.kind)
                 .ok_or(Error::InvalidProfile)?;
-            let executable = self
-                .config
-                .parent()
-                .ok_or(Error::InvalidProfile)?
-                .join("fixtures");
-            let result = profile.complete(&executable, agent, &request, start);
+            let result = profile.complete(agent, &request, start);
             process::check_interrupt()?;
             return result;
         }
