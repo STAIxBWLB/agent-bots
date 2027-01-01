@@ -48,7 +48,8 @@ fi
 if test -f "$dir/retry"; then
     # Exiting before the parent has written the whole prompt fails the run.
     /bin/cat > /dev/null
-    echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"RESPONSE_MARKER"}'
+    echo '{"type":"system","subtype":"init","mcp_servers":[],"tools":[]}'
+    echo '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"RESPONSE_MARKER"}'
     exit
 fi
 test -s host.json && test ! -e input.json || exit 1

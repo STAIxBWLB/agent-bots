@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
+// Covers every event in the tool loop. Core limits the reply separately.
+const MAX_EVENTS: usize = 16 * MAX_INPUT;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Host {
@@ -132,12 +135,12 @@ impl Profile {
             &mut command,
             input.as_bytes(),
             deadline,
-            MAX_INPUT,
+            MAX_EVENTS,
             request.lock,
         )?;
-        let text = claude::result(code, &bytes)?;
+        let text = claude::result(code, &bytes, agent.tools)?;
         if text.contains(&token)
-            || mentions_gateway(&text, address.ip())
+            || mentions_gateway(&text, address)
             || text.contains(key_file.to_str().ok_or(Error::InvalidProfile)?)
         {
             return Err(Error::InvalidOutput);
@@ -146,23 +149,29 @@ impl Profile {
     }
 }
 
-fn mentions_gateway(text: &str, gateway: IpAddr) -> bool {
-    let gateway = gateway.to_canonical();
-    let literal = gateway.to_string();
+fn mentions_gateway(text: &str, gateway: SocketAddr) -> bool {
+    let ip = gateway.ip().to_canonical();
+    let literal = ip.to_string();
+    let port = format!(":{}", gateway.port());
+    let same = |host: &str| host.parse::<IpAddr>().map(|found| found == ip);
     // Distinguish complete addresses that share a prefix. For malformed
     // fragments, keep refusing a literal echo rather than guessing its bounds.
-    text.split(|c: char| match gateway {
+    text.split(|c: char| match ip {
         IpAddr::V4(_) => !(c.is_ascii_digit() || c == '.'),
         IpAddr::V6(_) => !(c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
     })
-    .any(|part| match part.trim_matches('.').parse::<IpAddr>() {
-        Ok(ip) => ip == gateway,
-        Err(_) => part.contains(&literal),
+    .map(|part| part.trim_matches('.'))
+    .any(|part| {
+        // Without brackets, an IPv6 port reads as one more address group.
+        part.strip_suffix(&port)
+            .is_some_and(|host| same(host) == Ok(true))
+            || same(part).unwrap_or_else(|_| part.contains(&literal))
     })
 }
 
 mod claude {
     use super::*;
+    use serde_json::Value;
     use std::path::Path;
 
     pub(super) fn configure(
@@ -210,7 +219,8 @@ mod claude {
                 "host.json",
                 "--no-session-persistence",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--permission-mode",
                 "dontAsk",
                 "--tools",
@@ -226,10 +236,26 @@ mod claude {
         Ok(())
     }
 
-    pub(super) fn result(code: i32, bytes: &[u8]) -> Result<String> {
+    pub(super) fn result(code: i32, bytes: &[u8], declared: &[String]) -> Result<String> {
+        let events = serde_json::Deserializer::from_slice(bytes)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::AgentFailed)?;
+        let inits = events
+            .iter()
+            .filter(|event| event["type"] == "system" && event["subtype"] == "init")
+            .collect::<Vec<_>>();
+        let ([init], Some((reply, earlier))) = (inits.as_slice(), events.split_last()) else {
+            return Err(Error::AgentFailed);
+        };
+        if reply["type"] != "result" || earlier.iter().any(|event| event["type"] == "result") {
+            return Err(Error::AgentFailed);
+        }
+        // The host still answers and reports success when its MCP server is missing.
+        if !ready(init, declared) {
+            return Err(Error::AgentFailed);
+        }
         // Error responses can contain gateway text even under subtype "success".
-        let reply: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|_| Error::AgentFailed)?;
         if reply["subtype"] == "error_max_turns" {
             return Err(Error::TurnLimit);
         }
@@ -248,6 +274,28 @@ mod claude {
             .map(str::to_owned)
             .ok_or(Error::AgentFailed)
     }
+
+    fn ready(init: &Value, declared: &[String]) -> bool {
+        let (Some(servers), Some(tools)) =
+            (init["mcp_servers"].as_array(), init["tools"].as_array())
+        else {
+            return false;
+        };
+        let connected = match servers.as_slice() {
+            [] => declared.is_empty(),
+            [server] => {
+                !declared.is_empty() && server["name"] == "abot" && server["status"] == "connected"
+            }
+            _ => false,
+        };
+        let expected = declared
+            .iter()
+            .map(|name| Value::from(format!("mcp__abot__{name}")))
+            .collect::<Vec<_>>();
+        connected
+            && tools.iter().all(|tool| expected.contains(tool))
+            && expected.iter().all(|tool| tools.contains(tool))
+    }
 }
 
 #[cfg(test)]
@@ -256,20 +304,34 @@ mod tests {
 
     #[test]
     fn gateway_echoes_distinguish_literal_addresses_and_ports() {
-        let ip = "10.0.0.1".parse().unwrap();
-        assert!(mentions_gateway("http://10.0.0.1:8080/", ip));
-        assert!(mentions_gateway("Gateway 10.0.0.1.", ip));
+        let gateway = "10.0.0.1:8080".parse().unwrap();
+        assert!(mentions_gateway("http://10.0.0.1:8080/", gateway));
+        assert!(mentions_gateway("Gateway 10.0.0.1.", gateway));
         assert!(!mentions_gateway(
             "110.0.0.1:8080, 10.0.0.10, 10.0.0.123",
-            ip
+            gateway
         ));
         assert!(mentions_gateway(
             "10.0.0.1",
-            "::ffff:10.0.0.1".parse().unwrap()
+            "[::ffff:10.0.0.1]:8080".parse().unwrap()
         ));
-        let ip = "fd00::1".parse().unwrap();
-        assert!(mentions_gateway("http://[fd00::1]:8080/", ip));
-        assert!(mentions_gateway("Address FD00:0::1.", ip));
-        assert!(!mentions_gateway("fd00::10, [fd00::100]:8080", ip));
+        let gateway = "[fd00::1]:8080".parse().unwrap();
+        for text in [
+            "http://[fd00::1]:8080/",
+            "Address FD00:0::1.",
+            "fd00::1:8080",
+            "http://fd00::1:8080/v1",
+            "Address FD00:0::1:8080.",
+            "fd00:0:0:0:0:0:0:1:8080",
+        ] {
+            assert!(mentions_gateway(text, gateway), "{text}");
+        }
+        for text in [
+            "fd00::10, [fd00::100]:8080",
+            "fd00::10:8080, fd00::2:8080",
+            "fd00::1:80, fd00::1:9090",
+        ] {
+            assert!(!mentions_gateway(text, gateway), "{text}");
+        }
     }
 }

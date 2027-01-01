@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ cooldown_sec = 0
 pause_after_failures = 2
 "#;
 
-fn request(stream: &TcpStream) -> Value {
+fn request(stream: &TcpStream, tools: &[&str]) -> Value {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -62,11 +62,11 @@ fn request(stream: &TcpStream) -> Value {
     let request: Value = serde_json::from_slice(&body).unwrap();
     let names = request["tools"]
         .as_array()
-        .unwrap()
-        .iter()
+        .into_iter()
+        .flatten()
         .map(|t| t["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(names, [TOOL]);
+    assert_eq!(names, tools);
     assert!(request["messages"].to_string().contains("INPUT_MARKER"));
     request
 }
@@ -140,7 +140,7 @@ impl Drop for Running {
 fn pinned_claude_against_loopback() {
     let binary = std::env::var_os("ABOT_CLAUDE_BIN").expect("set ABOT_CLAUDE_BIN");
     assert!(Path::new(&binary).is_absolute());
-    for mode in ["success", "limit", "unauthorized", "killed"] {
+    for mode in ["success", "limit", "unauthorized", "killed", "no-server"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("work");
         let private = temp.path().join("private");
@@ -151,11 +151,20 @@ fn pinned_claude_against_loopback() {
         fs::write(root.join(".abot/bots/brief.toml"), SPEC).unwrap();
         fs::write(root.join("item"), "INPUT_MARKER").unwrap();
         fs::write(root.join("SKILL.md"), "Use synthetic data.").unwrap();
+        // abot resolves the skill before it names its own path as the MCP server.
+        // Replacing a copy there makes the server exit at once.
+        let mut abot = PathBuf::from(env!("CARGO_BIN_EXE_abot"));
+        let mut swap = "";
+        if mode == "no-server" {
+            abot = bin.join("abot");
+            fs::copy(env!("CARGO_BIN_EXE_abot"), &abot).unwrap();
+            fs::write(bin.join("exits"), "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(bin.join("exits"), fs::Permissions::from_mode(0o700)).unwrap();
+            swap = r#"/bin/mv "${0%/*}/exits" "${0%/*}/abot""#;
+        }
         fs::write(
             bin.join("askill"),
-            r#"#!/bin/sh
-printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
-"#,
+            format!("#!/bin/sh\n{swap}\nprintf '{{\"skillMd\":\"%s/SKILL.md\"}}' \"$PWD\"\n"),
         )
         .unwrap();
         fs::set_permissions(bin.join("askill"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -169,7 +178,7 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         let bot = Bot::load(&root, "brief").unwrap();
         bot.enable(bot.fingerprint()).unwrap();
         let mut child = Running(Some(
-            Command::new(env!("CARGO_BIN_EXE_abot"))
+            Command::new(&abot)
                 .current_dir(&root)
                 .env_clear()
                 .env("PATH", &bin)
@@ -197,7 +206,8 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
                 Err(e) => panic!("{e}"),
             };
             count += 1;
-            let post = request(&stream);
+            let tools: &[&str] = if mode == "no-server" { &[] } else { &[TOOL] };
+            let post = request(&stream, tools);
             no_key(&private);
             if count == 2 {
                 let messages = post["messages"].to_string();
@@ -263,8 +273,14 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
                     }
                 );
                 assert!(!artifact.exists());
+                let state = fs::read(root.join(".abot/state/brief.json")).unwrap();
+                let state: Value = serde_json::from_slice(&state).unwrap();
+                assert!(state["checkpoint"].is_null());
             }
             assert!(fs::read_dir(&private).unwrap().next().is_none());
+        }
+        if mode == "no-server" {
+            assert!(!bin.join("exits").exists());
         }
         fs::remove_file(root.join("synthetic-key-file")).unwrap();
         no_key(temp.path());
