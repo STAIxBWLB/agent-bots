@@ -48,6 +48,11 @@ struct Fixture(TempDir);
 
 fn clean(bytes: &[u8]) {
     let data = String::from_utf8_lossy(bytes);
+    assert!(
+        !data.contains("SYNTHETIC_TOKEN")
+            && !data.contains("synthetic-key-file")
+            && !data.contains("127.0.0.1:9876")
+    );
     assert!(!data.contains("MARKER") && !data.contains("fixture-b2") && !data.contains("스레드"));
 }
 
@@ -133,17 +138,24 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         let dir = self.root().join(BIN);
         if expected == 0 {
             assert!(!dir.join("launches").exists());
+            assert!(!dir.join("probed").exists());
             assert!(!self.root().join("resolver-calls").exists());
             return;
         }
         let config: Value =
             serde_json::from_slice(&fs::read(dir.join("config-copy")).unwrap()).unwrap();
-        assert_eq!(config, json!({"mcp_tools":["abot_show"],"allow_cmds":[]}));
+        assert_eq!(
+            config,
+            json!({"mcpServers":{"abot":{
+                "command":Path::new(env!("CARGO_BIN_EXE_abot")).canonicalize().unwrap(),
+                "args":["mcp","--root",self.root().canonicalize().unwrap()]
+            }}})
+        );
         let entries = fs::read_to_string(dir.join("launches")).unwrap();
         assert_eq!(entries.lines().count(), expected);
-        for (i, line) in entries.lines().enumerate() {
+        for line in entries.lines() {
             let parts: Vec<_> = line.split('|').collect();
-            assert_eq!(parts[2], (i + 1).to_string());
+            assert_eq!(parts[2], "2");
             assert!(!Path::new(parts[1]).exists());
             let pid = parts[0].parse::<u32>().unwrap();
             assert!(
@@ -158,36 +170,26 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         }
     }
     fn mcp(&self, requests: Vec<Value>) -> Vec<Value> {
-        let mut child = self
-            .command()
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        for (i, mut req) in requests.into_iter().enumerate() {
-            req["jsonrpc"] = json!("2.0");
-            if req["method"] != "notifications/initialized" {
-                req["id"] = json!(i);
-            }
-            writeln!(stdin, "{req}").unwrap();
-        }
-        drop(stdin);
-        let data = checked(child.wait_with_output().unwrap(), 0);
-        serde_json::Deserializer::from_slice(&data)
-            .into_iter::<Value>()
-            .map(|v| v.unwrap())
-            .collect()
+        let lines = requests
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut req)| {
+                req["jsonrpc"] = json!("2.0");
+                if req["method"] != "notifications/initialized" {
+                    req["id"] = json!(i);
+                }
+                req.to_string()
+            })
+            .collect::<Vec<_>>();
+        raw_mcp(self, &lines)
     }
 }
 
 #[test]
 fn t1_claude_receipts_and_cleanup() {
     for (mode, code, launches, reason) in [
-        ("success", 0, 2, ""),
-        ("exhaust", 1, 2, "turn_limit"),
+        ("success", 0, 1, ""),
+        ("exhaust", 1, 1, "turn_limit"),
         ("timeout", 1, 1, "timeout"),
         ("closed", 1, 1, "timeout"),
     ] {
@@ -387,7 +389,7 @@ fn t2_mcp_only_projects_safe_read_fields() {
     symlink(f.root().join("SKILL.md"), &receipt).unwrap();
     let denied = f.mcp(vec![init, logs]);
     assert_eq!(denied[1]["result"]["isError"], true);
-    f.launches(2);
+    f.launches(1);
 }
 
 #[test]
@@ -529,7 +531,7 @@ fn t1_agent_path_violation_pauses_without_starting_host() {
     f.launches(0);
 }
 
-fn raw_mcp(f: &Fixture, lines: &[&str]) -> Vec<Value> {
+fn raw_mcp(f: &Fixture, lines: &[impl AsRef<str> + Sync]) -> Vec<Value> {
     let mut child = f
         .command()
         .arg("mcp")
@@ -539,11 +541,15 @@ fn raw_mcp(f: &Fixture, lines: &[&str]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    for line in lines {
-        writeln!(stdin, "{line}").unwrap();
-    }
-    drop(stdin);
-    let data = checked(child.wait_with_output().unwrap(), 0);
+    // Drain replies while sending the batch. Either pipe can fill first.
+    let data = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for line in lines {
+                writeln!(stdin, "{}", line.as_ref()).unwrap();
+            }
+        });
+        checked(child.wait_with_output().unwrap(), 0)
+    });
     serde_json::Deserializer::from_slice(&data)
         .into_iter::<Value>()
         .map(|v| v.unwrap())
@@ -730,4 +736,118 @@ fn explicit_mcp_root_reads_the_workspace_from_another_directory() {
         reply["result"]["structuredContent"]["bots"],
         json!(["brief"])
     );
+}
+
+#[test]
+fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
+    for (mode, reason) in [
+        ("success", ""),
+        ("exit", "agent_failed"),
+        ("error", "agent_failed"),
+        ("subtype", "agent_failed"),
+        ("denial", "agent_failed"),
+        ("blank", "agent_failed"),
+        ("unauthorized", "agent_failed"),
+        ("key", "invalid_output"),
+        ("key-file", "invalid_output"),
+        ("address", "invalid_output"),
+    ] {
+        let f = Fixture::new();
+        f.profile("claude", HOSTS[0].1, true, mode);
+        f.enable();
+        let receipt = f.run(i32::from(!reason.is_empty()));
+        let artifact = f.root().join("out/brief.md");
+        if reason.is_empty() {
+            assert_eq!(receipt["status"], "success");
+            assert_eq!(fs::read(artifact).unwrap(), b"RESPONSE_MARKER");
+        } else {
+            assert_eq!(receipt["reason"], reason, "{mode}");
+            assert!(!artifact.exists());
+        }
+        f.launches(1);
+        let mut dirs = vec![f.root().join(".abot/state")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                clean(path.file_name().unwrap().as_bytes());
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    clean(&fs::read(path).unwrap());
+                }
+            }
+        }
+        // Fixture::mcp checks both streams of every response.
+        let replies = f.mcp(vec![
+            tool("abot_list", json!({})),
+            tool("abot_show", json!({"id":"brief"})),
+            tool("abot_runs", json!({})),
+        ]);
+        let run = &replies[2]["result"]["structuredContent"]["runs"][0];
+        let log = f.mcp(vec![tool("abot_logs", json!({"run_id":run["run_id"]}))]);
+        assert_eq!(
+            log[0]["result"]["structuredContent"]["status"],
+            receipt["status"]
+        );
+    }
+}
+
+#[test]
+fn interleaves_large_prompt_and_output_and_bounds_early_exit() {
+    for (mode, reason) in [
+        ("write-first", ""),
+        ("no-read", "turn_limit"),
+        ("blocked", "timeout"),
+    ] {
+        let f = Fixture::new();
+        f.write(
+            "inputs/item",
+            &format!("{}INPUT_MARKER", "x".repeat(abot_core::MAX_INPUT - 40)),
+        );
+        f.profile("claude", HOSTS[0].1, true, mode);
+        f.enable();
+        let start = Instant::now();
+        let receipt = f.run(i32::from(!reason.is_empty()));
+        assert!(start.elapsed() < Duration::from_secs(8));
+        if reason.is_empty() {
+            assert_eq!(receipt["status"], "success");
+        } else {
+            assert_eq!(receipt["reason"], reason, "{mode}");
+        }
+        f.launches(1);
+    }
+}
+
+#[test]
+fn nonzero_resolver_cannot_supply_a_skill_even_with_valid_json() {
+    let f = Fixture::new();
+    f.profile("claude", HOSTS[0].1, true, "success");
+    f.executable(
+        "askill",
+        r#"#!/bin/sh
+printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
+exit 1
+"#,
+    );
+    f.enable();
+    assert_eq!(f.run(1)["reason"], "skill_unavailable");
+    assert!(!f.root().join(BIN).join("probed").exists());
+}
+
+#[test]
+fn resolves_the_installer_link_once_for_both_launches() {
+    let f = Fixture::new();
+    let bin = f.root().join(BIN);
+    symlink("fake-claude", bin.join("installed")).unwrap();
+    let script = include_str!("fixtures/host.sh")
+        .replace(": > \"$bin/probed\"", "/bin/rm \"$bin/installed\"");
+    f.executable("fake-claude", &script);
+    let profile =
+        fixtures::profile(f.root(), "claude", HOSTS[0].1, true).replace("fake-claude", "installed");
+    f.write("suite/abot/config.toml", &profile);
+    f.write(&format!("{BIN}/mode"), "success\n");
+    f.enable();
+    assert_eq!(f.run(0)["status"], "success");
+    assert!(!bin.join("installed").exists());
+    f.launches(1);
 }

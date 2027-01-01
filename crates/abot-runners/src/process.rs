@@ -1,10 +1,11 @@
 //! Bound both the pipe and exit wait, including a host that closes stdout and stalls.
 use abot_core::{Error, Result};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -132,10 +133,11 @@ impl Drop for Group {
 
 pub(super) fn capture(
     command: &mut Command,
+    mut input: &[u8],
     deadline: Instant,
     limit: usize,
     lock: &File,
-) -> Result<Vec<u8>> {
+) -> Result<(i32, Vec<u8>)> {
     let remaining = || {
         check_interrupt()?;
         deadline
@@ -149,36 +151,68 @@ pub(super) fn capture(
     let child = group.child.insert(
         command
             .process_group(pgid as i32)
-            .stdin(Stdio::null())
+            .stdin(if input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::AgentFailed)?,
     );
     let pid = Pid::from_child(child);
-    let mut pipe = child.stdout.take().ok_or(Error::AgentFailed)?;
+    let mut output = child.stdout.take();
+    let mut writer = child.stdin.take();
+    if let Some(pipe) = &writer {
+        // Readiness only guarantees room for a small write, not the whole prompt.
+        let flags = fcntl_getfl(pipe).map_err(|_| Error::AgentFailed)?;
+        fcntl_setfl(pipe, flags | OFlags::NONBLOCK).map_err(|_| Error::AgentFailed)?;
+    }
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
-    loop {
+    while output.is_some() || writer.is_some() {
         // Check the flag even if a signal arrived between the check and poll,
         // or was delivered on a different thread.
         let slice = remaining()?.min(Duration::from_millis(40));
         let timeout = Timespec::try_from(slice).map_err(|_| Error::Timeout)?;
-        let mut fds = [PollFd::new(&pipe, PollFlags::IN)];
+        let mut fds = Vec::with_capacity(2);
+        if let Some(pipe) = &output {
+            fds.push(PollFd::new(pipe, PollFlags::IN));
+        }
+        if let Some(pipe) = &writer {
+            fds.push(PollFd::new(pipe, PollFlags::OUT));
+        }
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) => continue,
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return Err(Error::AgentFailed),
             Ok(_) => (),
         }
-        let n = pipe.read(&mut chunk).map_err(|_| Error::AgentFailed)?;
-        if n == 0 {
-            break;
+        let readable = output.is_some() && !fds[0].revents().is_empty();
+        let writable = writer.is_some() && !fds[fds.len() - 1].revents().is_empty();
+        if readable && let Some(pipe) = &mut output {
+            match pipe.read(&mut chunk) {
+                Ok(0) => output = None,
+                Ok(n) if bytes.len() + n > limit => return Err(Error::OutputTooLarge),
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => (),
+                Err(_) => return Err(Error::AgentFailed),
+            }
         }
-        if bytes.len() + n > limit {
-            return Err(Error::OutputTooLarge);
+        if writable && let Some(pipe) = &mut writer {
+            match pipe.write(input) {
+                Ok(0) => return Err(Error::AgentFailed),
+                Ok(n) => input = &input[n..],
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+                // Drain a host's error response even if it refused the prompt.
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => writer = None,
+                Err(_) => return Err(Error::AgentFailed),
+            }
+            if input.is_empty() {
+                writer = None; // EOF lets the host finish reading.
+            }
         }
-        bytes.extend_from_slice(&chunk[..n]);
     }
 
     // Wait for exit without reaping the child before group cleanup.
@@ -186,7 +220,13 @@ pub(super) fn capture(
     loop {
         let left = remaining()?;
         match waitid(WaitId::Pid(pid), flags) {
-            Ok(Some(status)) if status.exit_status() == Some(0) => return Ok(bytes),
+            Ok(Some(status)) => {
+                let code = status.exit_status().ok_or(Error::AgentFailed)?;
+                if code == 0 && !input.is_empty() {
+                    return Err(Error::AgentFailed);
+                }
+                return Ok((code, bytes));
+            }
             Ok(None) => std::thread::sleep(left.min(Duration::from_millis(5))),
             Err(rustix::io::Errno::INTR) => continue,
             _ => return Err(Error::AgentFailed),

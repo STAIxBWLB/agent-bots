@@ -53,15 +53,30 @@ fn no_connection(stub: &TcpListener) {
 }
 
 fn wait(mut child: Child) -> Output {
+    // Drain both pipes during the bounded wait, including long MCP histories.
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            pipe.read_to_end(&mut data).unwrap();
+            data
+        })
+    }
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > Duration::from_secs(10) {
             child.kill().unwrap();
+            child.wait().unwrap();
             panic!("abot did not finish");
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    child.wait_with_output().unwrap()
+    Output {
+        status: child.wait().unwrap(),
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
 }
 
 impl Fixture {

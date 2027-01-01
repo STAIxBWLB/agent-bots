@@ -148,11 +148,14 @@ fn resolve(
             }
         }
     }
-    let stdout =
-        process::capture(&mut command, deadline, 64 * 1024, lock).map_err(|e| match e {
+    let (code, stdout) =
+        process::capture(&mut command, &[], deadline, 64 * 1024, lock).map_err(|e| match e {
             Error::Timeout | Error::Interrupted => e,
             _ => Error::SkillUnavailable,
         })?;
+    if code != 0 {
+        return Err(Error::SkillUnavailable);
+    }
     let skill: Resolved = serde_json::from_slice(&stdout).map_err(|_| Error::SkillUnavailable)?;
     if !skill.skill_md.is_absolute() {
         return Err(Error::SkillUnavailable);

@@ -46,10 +46,11 @@ if test "$1" = --version; then
 fi
 : > "$dir/launched"
 if test -f "$dir/retry"; then
-    echo '{"status":"done","text":"RESPONSE_MARKER"}'
+    echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"RESPONSE_MARKER"}'
     exit
 fi
-test -s host.json && test -s input.json || exit 1
+test -s host.json && test ! -e input.json || exit 1
+if ! test -f "$dir/blocked"; then /usr/bin/grep -q SKILL_MARKER; fi
 echo "$HOME" > "$dir/home"
 echo "$$" > "$dir/pid"
 echo SECRET_MARKER >&2
@@ -342,4 +343,17 @@ fn interrupt_stalled_chat_terminates_by_signal_and_releases_lock() {
             1
         );
     }
+}
+
+#[test]
+fn interrupt_while_writing_a_full_input_pipe() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut command = agent(&root, false);
+    fs::write(root.join("item"), "x".repeat(900_000)).unwrap();
+    let bin = root.join("suite/abot/fixtures");
+    fs::write(bin.join("blocked"), "").unwrap();
+    interrupt(&root, &mut command, Signal::TERM, false);
+    let home = fs::read_to_string(bin.join("home")).unwrap();
+    assert!(!Path::new(home.trim()).exists());
 }

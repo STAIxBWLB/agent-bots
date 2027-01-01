@@ -1,5 +1,5 @@
-//! A trusted fixture gets one turn per process. Only the parent can grant another.
-use abot_core::{Agent, Error, MAX_INPUT, Request, Result};
+//! Run one pinned host for the entire tool loop. The parent alone publishes output.
+use abot_core::{Agent, Error, MAX_INPUT, Request, Result, status::TOOLS};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -88,8 +88,9 @@ impl Profile {
             return Err(Error::PrivateInputUnsupported);
         }
         let (key, value) = self.marker()?;
+        let address = self.address.ok_or(Error::InvalidProfile)?;
         if matches!(self.host, Host::Codex)
-            || !self.address.is_some_and(super::allowed_address)
+            || !super::allowed_address(address)
             || self.model.trim().is_empty()
             || self.model.starts_with('-')
             || self.version.is_empty()
@@ -103,44 +104,134 @@ impl Profile {
         let home = request.private_dir;
         let mut probe = Command::new(&executable);
         probe.env_clear().current_dir(home).arg("--version");
-        let version = super::process::capture(&mut probe, deadline, 4096, request.lock)?;
+        let (code, version) =
+            super::process::capture(&mut probe, &[], deadline, 4096, request.lock)?;
+        if code != 0 {
+            return Err(Error::AgentFailed);
+        }
         if version.trim_ascii_end() != format!("{} (Claude Code)", self.version).as_bytes() {
             return Err(Error::HostVersionMismatch);
         }
-        let _token = super::read_key(
-            self.key_file
-                .as_deref()
-                .ok_or(Error::CredentialUnavailable)?,
+        let key_file = self
+            .key_file
+            .as_deref()
+            .ok_or(Error::CredentialUnavailable)?;
+        let token = super::read_key(key_file)?;
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .current_dir(home)
+            .env("PATH", "/usr/bin:/bin")
+            .env(key, value)
+            .env("HOME", home)
+            .env("TMPDIR", home.join("tmp"));
+        fs::create_dir(home.join("tmp"))?;
+        claude::configure(&mut command, home, agent, &self.model, address, &token)?;
+        let input = json!({"skill":skill,"task":request.task,"input":request.input}).to_string();
+        let (code, bytes) = super::process::capture(
+            &mut command,
+            input.as_bytes(),
+            deadline,
+            MAX_INPUT,
+            request.lock,
         )?;
-        let config_arg = "--settings";
-        let config = json!({"mcp_tools": agent.tools, "allow_cmds": agent.commands});
-        fs::write(home.join("host.json"), config.to_string())?;
-        let input = json!({"skill":skill,"task":request.task,"input":request.input});
-        fs::write(home.join("input.json"), input.to_string())?;
-
-        for turn in 1..=agent.max_turns {
-            let mut command = Command::new(&executable);
-            command
-                .env_clear()
-                .env(key, value)
-                .env("HOME", home)
-                .env("TMPDIR", home)
-                .current_dir(home)
-                .args([config_arg, "host.json", "--input", "input.json", "--turn"])
-                .arg(turn.to_string());
-            let bytes = super::process::capture(&mut command, deadline, MAX_INPUT, request.lock)?;
-            match serde_json::from_slice(&bytes).map_err(|_| Error::InvalidOutput)? {
-                Turn::Done { text } => return Ok(text),
-                Turn::Continue => (),
-            }
+        let text = claude::result(code, &bytes)?;
+        if text.contains(&token)
+            || text.contains(&address.to_string())
+            || text.contains(&address.ip().to_string())
+            || text.contains(key_file.to_str().ok_or(Error::InvalidProfile)?)
+        {
+            return Err(Error::InvalidOutput);
         }
-        Err(Error::TurnLimit)
+        Ok(text)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
-enum Turn {
-    Continue,
-    Done { text: String },
+mod claude {
+    use super::*;
+    use std::path::Path;
+
+    pub(super) fn configure(
+        command: &mut Command,
+        home: &Path,
+        agent: &Agent<'_>,
+        model: &str,
+        address: SocketAddr,
+        token: &str,
+    ) -> Result<()> {
+        let config = home.join("config");
+        fs::create_dir(&config)?;
+        let servers = if agent.tools.is_empty() {
+            json!({})
+        } else {
+            let abot = std::env::current_exe()?;
+            json!({"abot":{
+                "command": abot.to_str().ok_or(Error::InvalidProfile)?,
+                "args": ["mcp", "--root", agent.root.to_str().ok_or(Error::InvalidProfile)?]
+            }})
+        };
+        fs::write(
+            home.join("host.json"),
+            json!({"mcpServers":servers}).to_string(),
+        )?;
+        let tools = |allowed: bool| {
+            TOOLS
+                .iter()
+                .filter(|tool| agent.tools.iter().any(|name| name == **tool) == allowed)
+                .map(|name| format!("mcp__abot__{name}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        command
+            .env("CLAUDE_CONFIG_DIR", config)
+            .env("ANTHROPIC_AUTH_TOKEN", token)
+            .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+            .env("CLAUDE_CODE_MAX_RETRIES", "0")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .args([
+                "-p",
+                "--bare",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "host.json",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+                "--permission-mode",
+                "dontAsk",
+                "--tools",
+                "",
+            ])
+            .arg("--allowedTools")
+            .arg(tools(true))
+            .arg("--disallowedTools")
+            .arg(tools(false))
+            .arg("--max-turns")
+            .arg(agent.max_turns.to_string())
+            .args(["--model", model]);
+        Ok(())
+    }
+
+    pub(super) fn result(code: i32, bytes: &[u8]) -> Result<String> {
+        // Error responses can contain gateway text even under subtype "success".
+        let reply: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| Error::AgentFailed)?;
+        if reply["subtype"] == "error_max_turns" {
+            return Err(Error::TurnLimit);
+        }
+        if code != 0
+            || reply["subtype"] != "success"
+            || reply["is_error"] != false
+            || !reply["permission_denials"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            return Err(Error::AgentFailed);
+        }
+        reply["result"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::AgentFailed)
+    }
 }

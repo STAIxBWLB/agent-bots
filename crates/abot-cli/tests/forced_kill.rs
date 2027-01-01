@@ -37,7 +37,7 @@ cooldown_sec = 0
 pause_after_failures = 2
 "#;
 
-// Like interrupt.rs, signal readiness only after the private inputs exist.
+// Like interrupt.rs, signal readiness after the host has read the private input.
 // The resolver and host can both block, and every sleep has a finite lifetime.
 const HOST: &str = r#"#!/bin/sh
 set -eu
@@ -56,7 +56,7 @@ case "$0" in
             exit
         fi ;;
     *)
-        test -s host.json && test -s input.json
+        test -s host.json && test ! -e input.json && /usr/bin/grep -q SKILL_MARKER
         echo "$HOME" >> "$dir/launches"
         if [ "$mode" = path_cleanup ]; then
             root="$dir/../../.."
@@ -65,7 +65,7 @@ case "$0" in
             /bin/mkdir blocked
             : > blocked/item
             /bin/chmod 0500 blocked
-            echo '{"status":"done","text":"REPLY_MARKER"}'
+            echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}'
             exit
         fi
         if [ "$mode" = retry ]; then
@@ -73,7 +73,7 @@ case "$0" in
                 read -r group < "$dir/previous"
                 /bin/ps -axo pgid=,stat= | /usr/bin/awk -v old="$group" '$1 == old && $2 !~ /^Z/ {exit 1}'
             fi
-            echo '{"status":"done","text":"REPLY_MARKER"}'
+            echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}'
             exit
         fi ;;
 esac
@@ -95,7 +95,7 @@ case "$mode" in
             n=$((n+1))
         done
         [ "$mode" = normal ] || exit 1
-        echo '{"status":"done","text":"REPLY_MARKER"}' ;;
+        echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}' ;;
     *) exec /bin/sleep 8 ;;
 esac
 "#;
@@ -328,7 +328,7 @@ fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
         active.force();
         assert!(home.is_dir());
         if mode != "resolver" {
-            assert!(home.join("input.json").is_file());
+            assert!(home.join("host.json").is_file() && !home.join("input.json").exists());
         }
         assert!(f.receipts().is_empty());
         f.mode("retry");
@@ -651,7 +651,9 @@ fn t2_recover_after_workspace_move_and_temp_root_change() {
     let f = Fixture::new("ignore", SPEC);
     f.start().force();
     let home = f.home();
-    assert!(home.is_absolute() && home.join("input.json").exists());
+    assert!(
+        home.is_absolute() && home.join("host.json").exists() && !home.join("input.json").exists()
+    );
     assert_eq!(home.parent().unwrap(), f.1.path().canonicalize().unwrap());
     assert!(!home.starts_with(f.root().canonicalize().unwrap()));
     let destination = tempfile::tempdir().unwrap();

@@ -343,7 +343,7 @@ fn replay(host: &str) {
                 server.join().unwrap();
             } else {
                 let log = fs::read_to_string(&launches).unwrap();
-                assert_eq!(log.lines().count(), 2);
+                assert_eq!(log.lines().count(), 1);
                 for line in log.lines() {
                     let mut fields = line.split('|');
                     gone(fields.next().unwrap());
