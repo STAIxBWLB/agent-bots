@@ -46,6 +46,8 @@ if test "$1" = --version; then
 fi
 : > "$dir/launched"
 if test -f "$dir/retry"; then
+    # Exit 0 with unread input is a failure, so drain the prompt first.
+    /bin/cat > /dev/null
     echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"RESPONSE_MARKER"}'
     exit
 fi
