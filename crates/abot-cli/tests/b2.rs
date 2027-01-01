@@ -779,6 +779,7 @@ fn claude_events_require_a_connected_server_and_the_declared_tools() {
         ("mcp-none", true, "agent_failed"),
         ("mcp-other", true, "agent_failed"),
         ("mcp-two", true, "agent_failed"),
+        ("mcp-one", false, "agent_failed"),
         ("mcp-two", false, "agent_failed"),
         ("mcp-exhaust", true, "agent_failed"),
         ("tool-missing", true, "agent_failed"),

@@ -158,8 +158,15 @@ fn pinned_claude_against_loopback() {
         if mode == "no-server" {
             abot = bin.join("abot");
             fs::copy(env!("CARGO_BIN_EXE_abot"), &abot).unwrap();
-            fs::write(bin.join("exits"), "#!/bin/sh\nexit 1\n").unwrap();
-            fs::set_permissions(bin.join("exits"), fs::Permissions::from_mode(0o700)).unwrap();
+            // Linux reports a replaced executable as "abot (deleted)".
+            for name in ["exits", "abot (deleted)"] {
+                fs::write(
+                    bin.join(name),
+                    "#!/bin/sh\n: > \"${0%/*}/started\"\nexit 1\n",
+                )
+                .unwrap();
+                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+            }
             swap = r#"/bin/mv "${0%/*}/exits" "${0%/*}/abot""#;
         }
         fs::write(
@@ -280,7 +287,7 @@ fn pinned_claude_against_loopback() {
             assert!(fs::read_dir(&private).unwrap().next().is_none());
         }
         if mode == "no-server" {
-            assert!(!bin.join("exits").exists());
+            assert!(bin.join("started").exists());
         }
         fs::remove_file(root.join("synthetic-key-file")).unwrap();
         no_key(temp.path());

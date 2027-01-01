@@ -153,20 +153,51 @@ fn mentions_gateway(text: &str, gateway: SocketAddr) -> bool {
     let ip = gateway.ip().to_canonical();
     let literal = ip.to_string();
     let port = format!(":{}", gateway.port());
-    let same = |host: &str| host.parse::<IpAddr>().map(|found| found == ip);
+    let parse = |host: &str| host.parse::<IpAddr>().map(|found| found.to_canonical());
     // Distinguish complete addresses that share a prefix. For malformed
     // fragments, keep refusing a literal echo rather than guessing its bounds.
-    text.split(|c: char| match ip {
-        IpAddr::V4(_) => !(c.is_ascii_digit() || c == '.'),
-        IpAddr::V6(_) => !(c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
-    })
-    .map(|part| part.trim_matches('.'))
-    .any(|part| {
-        // Without brackets, an IPv6 port reads as one more address group.
-        part.strip_suffix(&port)
-            .is_some_and(|host| same(host) == Ok(true))
-            || same(part).unwrap_or_else(|_| part.contains(&literal))
-    })
+    let dotted = ip.is_ipv4()
+        && text
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map(|part| part.trim_matches('.'))
+            .any(|part| parse(part).map_or_else(|_| part.contains(&literal), |found| found == ip));
+    // An IPv4 gateway can also be written as a mapped IPv6 address.
+    dotted
+        || text
+            .split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, ':' | '.')))
+            .any(|part| {
+                let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                let (before, after) = (&text[..start], &text[start + part.len()..]);
+                // These brackets hold a complete address. Others can be prose.
+                let bracketed = before.ends_with("//[")
+                    || before.ends_with('[')
+                        && after
+                            .strip_prefix("]:")
+                            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+                let part = trim_punctuation(part);
+                // Without brackets, an IPv6 port reads as one more address group.
+                let with_port = !bracketed
+                    && part
+                        .strip_suffix(&port)
+                        .is_some_and(|host| parse(host) == Ok(ip));
+                with_port
+                    || parse(part).map_or_else(
+                        |_| ip.is_ipv6() && part.contains(&literal),
+                        |found| found == ip,
+                    )
+            })
+}
+
+/// Removes sentence punctuation but keeps a leading or trailing `::`.
+fn trim_punctuation(part: &str) -> &str {
+    let mut part = part.trim_matches('.');
+    if !part.starts_with("::") {
+        part = part.strip_prefix(':').unwrap_or(part);
+    }
+    if !part.ends_with("::") {
+        part = part.strip_suffix(':').unwrap_or(part);
+    }
+    part.trim_matches('.')
 }
 
 mod claude {
@@ -315,6 +346,23 @@ mod tests {
             "10.0.0.1",
             "[::ffff:10.0.0.1]:8080".parse().unwrap()
         ));
+        let mapped = "[::ffff:a00:1]:8080".parse().unwrap();
+        for gateway in [gateway, mapped] {
+            for text in [
+                "Address ::ffff:a00:1:8080",
+                "Address ::FFFF:A00:1:8080: unavailable",
+                "http://[::ffff:a00:1]:8080/",
+                "::ffff:10.0.0.1:8080",
+            ] {
+                assert!(mentions_gateway(text, gateway), "{text}");
+            }
+            for text in [
+                "::ffff:a00:10, ::ffff:a00:2:8080",
+                "http://[::ffff:a00:1:8080]/",
+            ] {
+                assert!(!mentions_gateway(text, gateway), "{text}");
+            }
+        }
         let gateway = "[fd00::1]:8080".parse().unwrap();
         for text in [
             "http://[fd00::1]:8080/",
@@ -323,6 +371,10 @@ mod tests {
             "http://fd00::1:8080/v1",
             "Address FD00:0::1:8080.",
             "fd00:0:0:0:0:0:0:1:8080",
+            "Address FD00:0::1:8080: unavailable",
+            "gateway:FD00:0::1:8080",
+            "FD00:0::1: unavailable",
+            "[FD00:0::1:8080](https://example.com)",
         ] {
             assert!(mentions_gateway(text, gateway), "{text}");
         }
@@ -330,6 +382,10 @@ mod tests {
             "fd00::10, [fd00::100]:8080",
             "fd00::10:8080, fd00::2:8080",
             "fd00::1:80, fd00::1:9090",
+            "fd00::10: unavailable",
+            "http://[fd00::1:8080]:8443/",
+            "http://[fd00::1:8080]/",
+            "[fd00::1:8080]:8443",
         ] {
             assert!(!mentions_gateway(text, gateway), "{text}");
         }

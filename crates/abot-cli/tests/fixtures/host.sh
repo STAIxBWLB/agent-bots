@@ -53,6 +53,7 @@ case "$mode" in
   mcp-pending) server='{"name":"abot","status":"pending"}' tool='' ;;
   mcp-status) server='{"name":"abot","status":"failed"}' ;;
   mcp-none) server='' ;;
+  mcp-one) server='{"name":"abot","status":"connected"}' ;;
   mcp-other) server='{"name":"other","status":"connected"}' ;;
   mcp-two) server='{"name":"abot","status":"connected"},{"name":"other","status":"connected"}' ;;
   tool-missing) tool='' ;;
