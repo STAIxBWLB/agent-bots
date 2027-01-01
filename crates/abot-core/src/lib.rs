@@ -22,6 +22,8 @@ pub enum Error {
     ForbiddenTools,
     ConfirmationRequired,
     PiiRequiresOnPrem,
+    PrivateInputUnsupported,
+    HostVersionMismatch,
     InvalidProfile,
     Busy,
     StateUnavailable,
@@ -127,7 +129,7 @@ impl Declaration {
         let a = &self.access;
         let l = &self.limits;
         let agent = self.run.runner == "agent";
-        if a.allow_cmds.iter().any(|cmd| !agent || cmd != "atask list") {
+        if !a.allow_cmds.is_empty() {
             return Err(Error::ForbiddenCommands);
         }
         if a.mcp_tools
@@ -170,7 +172,7 @@ impl Declaration {
 pub struct Agent<'a> {
     pub max_turns: u32,
     pub tools: &'a [String],
-    pub commands: &'a [String],
+    pub root: &'a Path,
 }
 
 pub struct Request<'a> {
@@ -502,7 +504,7 @@ impl Bot {
             agent: (d.run.runner == "agent").then_some(Agent {
                 max_turns: d.limits.max_turns,
                 tools: &d.access.mcp_tools,
-                commands: &d.access.allow_cmds,
+                root: &self.root,
             }),
             kind: &d.run.kind,
             pii: d.run.pii,

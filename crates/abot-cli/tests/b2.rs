@@ -1,3 +1,4 @@
+mod fixtures;
 use abot_core::{Bot, Outcome, Request, Result, Runner};
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -21,14 +22,14 @@ task = "PROMPT_MARKER"
 [run]
 runner = "agent"
 kind = "batch"
-pii = true
+pii = false
 [skills]
 use = ["synthetic"]
 [access]
 read_paths = ["inputs"]
 write_paths = ["out"]
 mcp_tools = ["abot_show"]
-allow_cmds = ["atask list"]
+allow_cmds = []
 [limits]
 max_turns = 2
 timeout_sec = 2
@@ -47,7 +48,19 @@ struct Fixture(TempDir);
 
 fn clean(bytes: &[u8]) {
     let data = String::from_utf8_lossy(bytes);
+    assert!(
+        !data.contains("SYNTHETIC_TOKEN")
+            && !data.contains("synthetic-key-file")
+            && !data.contains("127.0.0.1")
+    );
     assert!(!data.contains("MARKER") && !data.contains("fixture-b2") && !data.contains("스레드"));
+}
+
+fn assert_hint(diagnostic: &Value, required: &[&str]) {
+    let hint = diagnostic["next"].as_str().unwrap();
+    for term in required {
+        assert!(hint.contains(term), "missing {term} in diagnostic");
+    }
 }
 
 fn checked(out: Output, code: i32) -> Vec<u8> {
@@ -82,9 +95,7 @@ esac
 printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
 "#,
         );
-        for (host, _) in HOSTS {
-            f.executable(&format!("fake-{host}"), include_str!("fixtures/host.sh"));
-        }
+        f.executable("fake-claude", include_str!("fixtures/host.sh"));
         f
     }
 
@@ -100,7 +111,10 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn profile(&self, host: &str, marker: &str, on_prem: bool, mode: &str) {
-        self.write("suite/abot/config.toml", &format!("[agents.batch]\nhost = '{host}'\non_prem = {on_prem}\n[agents.batch.attribution]\n{marker}\n"));
+        self.write(
+            "suite/abot/config.toml",
+            &fixtures::profile(self.root(), host, marker, on_prem),
+        );
         self.write(&format!("{BIN}/mode"), &format!("{mode}\n"));
     }
     fn command(&self) -> Command {
@@ -115,13 +129,14 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
             .env("CODEX_THREAD_ID", "wrong");
         c
     }
-    fn run(&self, code: i32) -> Value {
-        let out = self
-            .command()
+    fn run_output(&self) -> Output {
+        self.command()
             .args(["run", "brief", "--json"])
             .output()
-            .unwrap();
-        serde_json::from_slice(&checked(out, code)).unwrap()
+            .unwrap()
+    }
+    fn run(&self, code: i32) -> Value {
+        serde_json::from_slice(&checked(self.run_output(), code)).unwrap()
     }
     fn enable(&self) {
         let bot = Bot::load(self.root(), "brief").unwrap();
@@ -131,6 +146,7 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         let dir = self.root().join(BIN);
         if expected == 0 {
             assert!(!dir.join("launches").exists());
+            assert!(!dir.join("probed").exists());
             assert!(!self.root().join("resolver-calls").exists());
             return;
         }
@@ -138,13 +154,16 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
             serde_json::from_slice(&fs::read(dir.join("config-copy")).unwrap()).unwrap();
         assert_eq!(
             config,
-            json!({"mcp_tools":["abot_show"],"allow_cmds":["atask list"]})
+            json!({"mcpServers":{"abot":{
+                "command":Path::new(env!("CARGO_BIN_EXE_abot")).canonicalize().unwrap(),
+                "args":["mcp","--root",self.root().canonicalize().unwrap()]
+            }}})
         );
         let entries = fs::read_to_string(dir.join("launches")).unwrap();
         assert_eq!(entries.lines().count(), expected);
-        for (i, line) in entries.lines().enumerate() {
+        for line in entries.lines() {
             let parts: Vec<_> = line.split('|').collect();
-            assert_eq!(parts[2], (i + 1).to_string());
+            assert_eq!(parts[2], "2");
             assert!(!Path::new(parts[1]).exists());
             let pid = parts[0].parse::<u32>().unwrap();
             assert!(
@@ -159,96 +178,95 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         }
     }
     fn mcp(&self, requests: Vec<Value>) -> Vec<Value> {
-        let mut child = self
-            .command()
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        for (i, mut req) in requests.into_iter().enumerate() {
-            req["jsonrpc"] = json!("2.0");
-            if req["method"] != "notifications/initialized" {
-                req["id"] = json!(i);
-            }
-            writeln!(stdin, "{req}").unwrap();
-        }
-        drop(stdin);
-        let data = checked(child.wait_with_output().unwrap(), 0);
-        serde_json::Deserializer::from_slice(&data)
-            .into_iter::<Value>()
-            .map(|v| v.unwrap())
-            .collect()
+        let lines = requests
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut req)| {
+                req["jsonrpc"] = json!("2.0");
+                if req["method"] != "notifications/initialized" {
+                    req["id"] = json!(i);
+                }
+                req.to_string()
+            })
+            .collect::<Vec<_>>();
+        raw_mcp(self, &lines)
     }
 }
 
 #[test]
-fn t1_both_hosts_share_receipts_and_cleanup() {
+fn t1_claude_receipts_and_cleanup() {
     for (mode, code, launches, reason) in [
-        ("success", 0, 2, ""),
-        ("exhaust", 1, 2, "turn_limit"),
+        ("success", 0, 1, ""),
+        ("exhaust", 1, 1, "turn_limit"),
         ("timeout", 1, 1, "timeout"),
         ("closed", 1, 1, "timeout"),
     ] {
-        let mut schema = None;
-        for (host, marker) in HOSTS {
-            let f = Fixture::new();
-            f.profile(host, marker, true, mode);
-            f.enable();
-            let start = Instant::now();
-            let receipt = f.run(code);
-            assert!(
-                receipt.get("status").is_some(),
-                "mode={mode} host={host} {receipt}"
-            );
-            assert!(start.elapsed() < Duration::from_secs(8));
-            let names = receipt
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
-            if let Some(prior) = schema.replace(names.clone()) {
-                assert_eq!(names, prior, "mode={mode} host={host} {receipt}");
-            }
-            let file = fs::read_dir(f.root().join(".abot/state/runs"))
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            let raw = fs::read(file).unwrap();
-            clean(&raw);
-            let mut saved: Value = serde_json::from_slice(&raw).unwrap();
+        let (host, marker) = HOSTS[0];
+        let f = Fixture::new();
+        f.profile(host, marker, true, mode);
+        f.enable();
+        let start = Instant::now();
+        let receipt = f.run(code);
+        assert!(
+            receipt.get("status").is_some(),
+            "mode={mode} host={host} {receipt}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(8));
+        let names = receipt
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
             if code == 0 {
-                assert_eq!(
-                    saved.as_object_mut().unwrap().remove("items"),
-                    Some(json!(["inputs/item"]))
-                );
-            }
-            assert_eq!(saved, receipt);
-            let artifact = f.root().join("out/brief.md");
-            if code == 0 {
-                assert_eq!(receipt["status"], "success");
-                assert_eq!(
-                    receipt["artifact_sha256"],
-                    abot_core::digest(b"RESPONSE_MARKER")
-                );
-                assert_eq!(fs::read_to_string(artifact).unwrap(), "RESPONSE_MARKER");
-                assert_eq!(f.run(0)["reason"], "unchanged");
+                vec![
+                    "artifact_sha256",
+                    "at",
+                    "bot",
+                    "checkpoint",
+                    "elapsed_ms",
+                    "status",
+                ]
             } else {
-                assert_eq!(receipt["reason"], reason);
-                assert!(!artifact.exists());
-                let state: Value = serde_json::from_slice(
-                    &fs::read(f.root().join(".abot/state/brief.json")).unwrap(),
-                )
-                .unwrap();
-                assert!(state["checkpoint"].is_null());
+                vec!["at", "bot", "elapsed_ms", "paused", "reason", "status"]
             }
-            f.launches(launches);
+        );
+        let file = fs::read_dir(f.root().join(".abot/state/runs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = fs::read(file).unwrap();
+        clean(&raw);
+        let mut saved: Value = serde_json::from_slice(&raw).unwrap();
+        if code == 0 {
+            assert_eq!(
+                saved.as_object_mut().unwrap().remove("items"),
+                Some(json!(["inputs/item"]))
+            );
         }
+        assert_eq!(saved, receipt);
+        let artifact = f.root().join("out/brief.md");
+        if code == 0 {
+            assert_eq!(receipt["status"], "success");
+            assert_eq!(
+                receipt["artifact_sha256"],
+                abot_core::digest(b"RESPONSE_MARKER")
+            );
+            assert_eq!(fs::read_to_string(artifact).unwrap(), "RESPONSE_MARKER");
+            assert_eq!(f.run(0)["reason"], "unchanged");
+        } else {
+            assert_eq!(receipt["reason"], reason);
+            assert!(!artifact.exists());
+            let state: Value =
+                serde_json::from_slice(&fs::read(f.root().join(".abot/state/brief.json")).unwrap())
+                    .unwrap();
+            assert!(state["checkpoint"].is_null());
+        }
+        f.launches(launches);
     }
 }
 
@@ -268,12 +286,19 @@ fn t2_launch_requires_native_attribution_safe_grants_and_route() {
             f.launches(0);
         }
         let f = Fixture::new();
+        f.write(
+            ".abot/bots/brief.toml",
+            &SPEC.replace("pii = false", "pii = true"),
+        );
         f.profile(host, marker, false, "success");
         f.enable();
-        assert_eq!(f.run(1)["reason"], "pii_requires_on_prem");
+        assert_eq!(f.run(1)["reason"], "private_input_unsupported");
         f.launches(0);
         f.profile(host, marker, true, "success");
+        assert_eq!(f.run(1)["reason"], "private_input_unsupported");
+        f.launches(0);
         for bad in [
+            "atask list",
             "send",
             "approve",
             "complete",
@@ -282,10 +307,21 @@ fn t2_launch_requires_native_attribution_safe_grants_and_route() {
             "atask list && send",
         ] {
             for (from, reason) in [
-                ("atask list", "forbidden_commands"),
+                ("allow_cmds = []", "forbidden_commands"),
                 ("abot_show", "forbidden_tools"),
             ] {
-                f.write(".abot/bots/brief.toml", &SPEC.replace(from, bad));
+                let spec = if reason == "forbidden_commands" {
+                    SPEC.replace(from, &format!("allow_cmds = ['{bad}']"))
+                } else {
+                    SPEC.replace(from, bad)
+                };
+                f.write(".abot/bots/brief.toml", &spec);
+                let invalid = f.command().args(["validate", "brief"]).output().unwrap();
+                let diagnostic: Value = serde_json::from_slice(&checked(invalid, 1)).unwrap();
+                assert_eq!(diagnostic["reason"], reason);
+                if reason == "forbidden_commands" {
+                    assert_hint(&diagnostic, &["allow_cmds", "empty"]);
+                }
                 assert_eq!(f.run(1)["reason"], reason);
                 f.launches(0);
             }
@@ -300,7 +336,7 @@ fn tool(name: &str, arguments: Value) -> Value {
 #[test]
 fn t2_mcp_only_projects_safe_read_fields() {
     let f = Fixture::new();
-    f.profile("codex", HOSTS[1].1, true, "success");
+    f.profile("claude", HOSTS[0].1, true, "success");
     let init = json!({"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
     let before = f.mcp(vec![
         init.clone(),
@@ -362,7 +398,7 @@ fn t2_mcp_only_projects_safe_read_fields() {
     symlink(f.root().join("SKILL.md"), &receipt).unwrap();
     let denied = f.mcp(vec![init, logs]);
     assert_eq!(denied[1]["result"]["isError"], true);
-    f.launches(2);
+    f.launches(1);
 }
 
 #[test]
@@ -504,7 +540,7 @@ fn t1_agent_path_violation_pauses_without_starting_host() {
     f.launches(0);
 }
 
-fn raw_mcp(f: &Fixture, lines: &[&str]) -> Vec<Value> {
+fn raw_mcp(f: &Fixture, lines: &[impl AsRef<str> + Sync]) -> Vec<Value> {
     let mut child = f
         .command()
         .arg("mcp")
@@ -514,11 +550,15 @@ fn raw_mcp(f: &Fixture, lines: &[&str]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    for line in lines {
-        writeln!(stdin, "{line}").unwrap();
-    }
-    drop(stdin);
-    let data = checked(child.wait_with_output().unwrap(), 0);
+    // Drain replies while sending the batch. Either pipe can fill first.
+    let data = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for line in lines {
+                writeln!(stdin, "{}", line.as_ref()).unwrap();
+            }
+        });
+        checked(child.wait_with_output().unwrap(), 0)
+    });
     serde_json::Deserializer::from_slice(&data)
         .into_iter::<Value>()
         .map(|v| v.unwrap())
@@ -528,7 +568,7 @@ fn raw_mcp(f: &Fixture, lines: &[&str]) -> Vec<Value> {
 #[test]
 fn t8_ac1_invalid_requests_without_id_are_rejected_notifications_stay_silent() {
     let f = Fixture::new();
-    f.profile("codex", HOSTS[1].1, true, "success");
+    f.profile("claude", HOSTS[0].1, true, "success");
     let invalid = [
         "{}",
         "[]",
@@ -590,12 +630,12 @@ fn t8_ac2_codex_marker_matches_host_contract_without_leaking() {
     let f = Fixture::new();
     f.profile("codex", "CODEX_THREAD_ID = '스레드-b2'", true, "success");
     f.enable();
-    let receipt = f.run(0);
-    assert_eq!(receipt["status"], "success");
+    let receipt = f.run(1);
+    assert_eq!(receipt["reason"], "invalid_profile");
     for entry in fs::read_dir(f.root().join(".abot/state/runs")).unwrap() {
         clean(&fs::read(entry.unwrap().path()).unwrap());
     }
-    f.launches(2);
+    f.launches(0);
     for (host, _) in HOSTS {
         for bad in [
             "CODEX_THREAD_ID = ''",
@@ -613,4 +653,239 @@ fn t8_ac2_codex_marker_matches_host_contract_without_leaking() {
             f.launches(0);
         }
     }
+}
+
+#[test]
+fn agent_preflight_refuses_before_prompt_or_request() {
+    for (case, reason, resolved, probed) in [
+        ("public", "invalid_profile", false, false),
+        ("mapped", "invalid_profile", false, false),
+        ("zone", "invalid_profile", false, false),
+        ("relative", "invalid_profile", true, false),
+        ("writable", "invalid_profile", true, false),
+        ("non-executable", "invalid_profile", true, false),
+        ("directory", "invalid_profile", true, false),
+        ("version", "host_version_mismatch", true, true),
+        ("missing", "credential_unavailable", true, true),
+        ("unsafe", "credential_unavailable", true, true),
+        ("link", "credential_unavailable", true, true),
+        ("unset", "credential_unavailable", true, true),
+    ] {
+        let f = Fixture::new();
+        f.enable();
+        let stub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        stub.set_nonblocking(true).unwrap();
+        let bin = f.root().join(BIN);
+        let host = bin.join("fake-claude");
+        let key = f.root().join("synthetic-key-file");
+        let mut profile = fixtures::profile(f.root(), "claude", HOSTS[0].1, true);
+        let address = match case {
+            "public" => "203.0.113.1:80".to_owned(),
+            "mapped" => "[::ffff:203.0.113.1]:80".to_owned(),
+            "zone" => "[fd00::1%3]:80".to_owned(),
+            _ => stub.local_addr().unwrap().to_string(),
+        };
+        profile = profile.replace("127.0.0.1:9876", &address);
+        match case {
+            "relative" => profile = profile.replace(host.to_str().unwrap(), "fake-claude"),
+            "directory" => profile = profile.replace(host.to_str().unwrap(), bin.to_str().unwrap()),
+            "writable" => fs::set_permissions(host, fs::Permissions::from_mode(0o720)).unwrap(),
+            "non-executable" => {
+                fs::set_permissions(host, fs::Permissions::from_mode(0o600)).unwrap()
+            }
+            "version" => {
+                profile = profile.replace("2.1.358", "2.1.35");
+                fs::remove_file(key).unwrap();
+            }
+            "missing" => fs::remove_file(key).unwrap(),
+            "unsafe" => fs::set_permissions(key, fs::Permissions::from_mode(0o640)).unwrap(),
+            "link" => {
+                fs::rename(&key, bin.join("other")).unwrap();
+                symlink(bin.join("other"), key).unwrap();
+            }
+            "unset" => {
+                profile = profile
+                    .lines()
+                    .filter(|s| !s.starts_with("key_file"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => {}
+        }
+        f.write("suite/abot/config.toml", &profile);
+        let out = f.run_output();
+        if case == "writable" {
+            assert_hint(
+                &serde_json::from_slice(&out.stderr).unwrap(),
+                &["Claude", "binary", "owner", "permissions"],
+            );
+        }
+        let receipt: Value = serde_json::from_slice(&checked(out, 1)).unwrap();
+        assert_eq!(receipt["reason"], reason, "{case}");
+        assert_eq!(f.root().join("resolver-calls").exists(), resolved, "{case}");
+        assert_eq!(bin.join("probed").exists(), probed, "{case}");
+        assert!(!bin.join("launches").exists());
+        assert_eq!(
+            stub.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn explicit_mcp_root_reads_the_workspace_from_another_directory() {
+    let f = Fixture::new();
+    let mut child = f
+        .command()
+        .current_dir(f.root().join(BIN))
+        .args(["mcp", "--root"])
+        .arg(f.root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"abot_list"}});
+    writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+    let reply: Value =
+        serde_json::from_slice(&checked(child.wait_with_output().unwrap(), 0)).unwrap();
+    assert_eq!(
+        reply["result"]["structuredContent"]["bots"],
+        json!(["brief"])
+    );
+}
+
+#[test]
+fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
+    for (mode, reason) in [
+        ("success", ""),
+        ("exit", "agent_failed"),
+        ("error", "agent_failed"),
+        ("subtype", "agent_failed"),
+        ("denial", "agent_failed"),
+        ("blank", "agent_failed"),
+        ("unauthorized", "agent_failed"),
+        ("key", "invalid_output"),
+        ("key-file", "invalid_output"),
+        ("address", "invalid_output"),
+        ("bare-ip", "invalid_output"),
+    ] {
+        let f = Fixture::new();
+        f.profile("claude", HOSTS[0].1, true, mode);
+        f.enable();
+        let out = f.run_output();
+        if reason == "invalid_output" {
+            assert_hint(
+                &serde_json::from_slice(&out.stderr).unwrap(),
+                &["configured key", "gateway address", "key file path"],
+            );
+        }
+        let receipt: Value =
+            serde_json::from_slice(&checked(out, i32::from(!reason.is_empty()))).unwrap();
+        let artifact = f.root().join("out/brief.md");
+        if reason.is_empty() {
+            assert_eq!(receipt["status"], "success");
+            assert_eq!(fs::read(artifact).unwrap(), b"RESPONSE_MARKER");
+        } else {
+            assert_eq!(receipt["reason"], reason, "{mode}");
+            assert!(!artifact.exists());
+        }
+        f.launches(1);
+        let mut dirs = vec![f.root().join(".abot/state")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                clean(path.file_name().unwrap().as_bytes());
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    clean(&fs::read(path).unwrap());
+                }
+            }
+        }
+        // Fixture::mcp checks both streams of every response.
+        let replies = f.mcp(vec![
+            tool("abot_list", json!({})),
+            tool("abot_show", json!({"id":"brief"})),
+            tool("abot_runs", json!({})),
+        ]);
+        let run = &replies[2]["result"]["structuredContent"]["runs"][0];
+        let log = f.mcp(vec![tool("abot_logs", json!({"run_id":run["run_id"]}))]);
+        assert_eq!(
+            log[0]["result"]["structuredContent"]["status"],
+            receipt["status"]
+        );
+    }
+}
+
+#[test]
+fn interleaves_large_prompt_and_output_and_bounds_early_exit() {
+    for (mode, reason) in [
+        ("write-first", ""),
+        ("no-read", "turn_limit"),
+        ("blocked", "timeout"),
+    ] {
+        let f = Fixture::new();
+        f.write(
+            "inputs/item",
+            &format!("{}INPUT_MARKER", "x".repeat(abot_core::MAX_INPUT - 40)),
+        );
+        f.profile("claude", HOSTS[0].1, true, mode);
+        f.enable();
+        let start = Instant::now();
+        let receipt = f.run(i32::from(!reason.is_empty()));
+        assert!(start.elapsed() < Duration::from_secs(8));
+        if reason.is_empty() {
+            assert_eq!(receipt["status"], "success");
+        } else {
+            assert_eq!(receipt["reason"], reason, "{mode}");
+        }
+        f.launches(1);
+    }
+}
+
+#[test]
+fn nonzero_resolver_cannot_supply_a_skill_even_with_valid_json() {
+    let f = Fixture::new();
+    f.profile("claude", HOSTS[0].1, true, "success");
+    f.executable(
+        "askill",
+        r#"#!/bin/sh
+printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
+exit 1
+"#,
+    );
+    f.enable();
+    assert_eq!(f.run(1)["reason"], "skill_unavailable");
+    assert!(!f.root().join(BIN).join("probed").exists());
+}
+
+#[test]
+fn resolves_the_installer_link_once_for_both_launches() {
+    let f = Fixture::new();
+    let bin = f.root().join(BIN);
+    symlink("fake-claude", bin.join("installed")).unwrap();
+    let script = include_str!("fixtures/host.sh")
+        .replace(": > \"$bin/probed\"", "/bin/rm \"$bin/installed\"");
+    f.executable("fake-claude", &script);
+    let profile =
+        fixtures::profile(f.root(), "claude", HOSTS[0].1, true).replace("fake-claude", "installed");
+    f.write("suite/abot/config.toml", &profile);
+    f.write(&format!("{BIN}/mode"), "success\n");
+    f.enable();
+    assert_eq!(f.run(0)["status"], "success");
+    assert!(!bin.join("installed").exists());
+    f.launches(1);
+}
+
+#[test]
+fn gateway_prefix_in_other_addresses_is_not_a_secret() {
+    let f = Fixture::new();
+    f.profile("claude", HOSTS[0].1, true, "other-hosts");
+    f.enable();
+    assert_eq!(f.run(0)["status"], "success");
+    assert_eq!(
+        fs::read_to_string(f.root().join("out/brief.md")).unwrap(),
+        "127.0.0.10 and 127.0.0.123:9876"
+    );
 }

@@ -1,10 +1,12 @@
-//! A trusted fixture gets one turn per process. Only the parent can grant another.
-use abot_core::{Agent, Error, MAX_INPUT, Request, Result};
+//! Run one pinned host for the entire tool loop. The parent alone publishes output.
+use abot_core::{Agent, Error, MAX_INPUT, Request, Result, status::TOOLS};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
@@ -19,7 +21,17 @@ enum Host {
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     host: Host,
-    on_prem: bool,
+    #[serde(rename = "on_prem")]
+    _on_prem: bool,
+    // Validate host-specific settings after checking the attribution marker.
+    #[serde(default)]
+    binary: PathBuf,
+    #[serde(default)]
+    version: String,
+    address: Option<SocketAddr>,
+    #[serde(default)]
+    model: String,
+    key_file: Option<PathBuf>,
     #[serde(default)]
     attribution: HashMap<String, String>,
 }
@@ -46,57 +58,218 @@ impl Profile {
         Ok((key, value))
     }
 
+    fn binary(&self) -> Result<PathBuf> {
+        if !self.binary.is_absolute() {
+            return Err(Error::InvalidProfile);
+        }
+        let path = self
+            .binary
+            .canonicalize()
+            .map_err(|_| Error::InvalidProfile)?;
+        let meta = path.symlink_metadata().map_err(|_| Error::InvalidProfile)?;
+        let user = rustix::process::geteuid().as_raw();
+        if !meta.is_file()
+            || (meta.uid() != user && meta.uid() != 0)
+            || meta.mode() & 0o022 != 0
+            || meta.mode() & 0o111 == 0
+        {
+            return Err(Error::InvalidProfile);
+        }
+        Ok(path)
+    }
+
     pub(super) fn complete(
         &self,
-        fixtures: &Path,
         agent: &Agent<'_>,
         request: &Request<'_>,
         start: Instant,
     ) -> Result<String> {
-        if request.pii && !self.on_prem {
-            return Err(Error::PiiRequiresOnPrem);
+        if request.pii {
+            return Err(Error::PrivateInputUnsupported);
         }
         let (key, value) = self.marker()?;
-        let (binary, config_arg) = match self.host {
-            Host::Claude => ("fake-claude", "--settings"),
-            Host::Codex => ("fake-codex", "--config"),
-        };
-        let dir = fixtures.canonicalize().map_err(|_| Error::InvalidProfile)?;
-        let executable = dir.join(binary);
-        if !executable.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let address = self.address.ok_or(Error::InvalidProfile)?;
+        if matches!(self.host, Host::Codex)
+            || !super::allowed_address(address)
+            || self.model.trim().is_empty()
+            || self.model.starts_with('-')
+            || self.version.is_empty()
+            || self.version.chars().any(char::is_whitespace)
+        {
             return Err(Error::InvalidProfile);
         }
         let deadline = start + request.timeout;
         let skill = super::resolve(request.skill, deadline, Some((key, value)), request.lock)?;
+        let executable = self.binary()?;
         let home = request.private_dir;
-        let config = json!({"mcp_tools": agent.tools, "allow_cmds": agent.commands});
-        fs::write(home.join("host.json"), config.to_string())?;
-        let input = json!({"skill":skill,"task":request.task,"input":request.input});
-        fs::write(home.join("input.json"), input.to_string())?;
-
-        for turn in 1..=agent.max_turns {
-            let mut command = Command::new(&executable);
-            command
-                .env_clear()
-                .env(key, value)
-                .env("HOME", home)
-                .env("TMPDIR", home)
-                .current_dir(home)
-                .args([config_arg, "host.json", "--input", "input.json", "--turn"])
-                .arg(turn.to_string());
-            let bytes = super::process::capture(&mut command, deadline, MAX_INPUT, request.lock)?;
-            match serde_json::from_slice(&bytes).map_err(|_| Error::InvalidOutput)? {
-                Turn::Done { text } => return Ok(text),
-                Turn::Continue => (),
-            }
+        let mut probe = Command::new(&executable);
+        probe.env_clear().current_dir(home).arg("--version");
+        let (code, version) =
+            super::process::capture(&mut probe, &[], deadline, 4096, request.lock)?;
+        if code != 0 {
+            return Err(Error::AgentFailed);
         }
-        Err(Error::TurnLimit)
+        if version.trim_ascii_end() != format!("{} (Claude Code)", self.version).as_bytes() {
+            return Err(Error::HostVersionMismatch);
+        }
+        let key_file = self
+            .key_file
+            .as_deref()
+            .ok_or(Error::CredentialUnavailable)?;
+        let token = super::read_key(key_file)?;
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .current_dir(home)
+            .env("PATH", "/usr/bin:/bin")
+            .env(key, value)
+            .env("HOME", home)
+            .env("TMPDIR", home.join("tmp"));
+        fs::create_dir(home.join("tmp"))?;
+        claude::configure(&mut command, home, agent, &self.model, address, &token)?;
+        let input = json!({"skill":skill,"task":request.task,"input":request.input}).to_string();
+        let (code, bytes) = super::process::capture(
+            &mut command,
+            input.as_bytes(),
+            deadline,
+            MAX_INPUT,
+            request.lock,
+        )?;
+        let text = claude::result(code, &bytes)?;
+        if text.contains(&token)
+            || mentions_gateway(&text, address.ip())
+            || text.contains(key_file.to_str().ok_or(Error::InvalidProfile)?)
+        {
+            return Err(Error::InvalidOutput);
+        }
+        Ok(text)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
-enum Turn {
-    Continue,
-    Done { text: String },
+fn mentions_gateway(text: &str, gateway: IpAddr) -> bool {
+    let gateway = gateway.to_canonical();
+    let literal = gateway.to_string();
+    // Distinguish complete addresses that share a prefix. For malformed
+    // fragments, keep refusing a literal echo rather than guessing its bounds.
+    text.split(|c: char| match gateway {
+        IpAddr::V4(_) => !(c.is_ascii_digit() || c == '.'),
+        IpAddr::V6(_) => !(c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+    })
+    .any(|part| match part.trim_matches('.').parse::<IpAddr>() {
+        Ok(ip) => ip == gateway,
+        Err(_) => part.contains(&literal),
+    })
+}
+
+mod claude {
+    use super::*;
+    use std::path::Path;
+
+    pub(super) fn configure(
+        command: &mut Command,
+        home: &Path,
+        agent: &Agent<'_>,
+        model: &str,
+        address: SocketAddr,
+        token: &str,
+    ) -> Result<()> {
+        let config = home.join("config");
+        fs::create_dir(&config)?;
+        let servers = if agent.tools.is_empty() {
+            json!({})
+        } else {
+            let abot = std::env::current_exe()?;
+            json!({"abot":{
+                "command": abot.to_str().ok_or(Error::InvalidProfile)?,
+                "args": ["mcp", "--root", agent.root.to_str().ok_or(Error::InvalidProfile)?]
+            }})
+        };
+        fs::write(
+            home.join("host.json"),
+            json!({"mcpServers":servers}).to_string(),
+        )?;
+        let tools = |allowed: bool| {
+            TOOLS
+                .iter()
+                .filter(|tool| agent.tools.iter().any(|name| name == **tool) == allowed)
+                .map(|name| format!("mcp__abot__{name}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        command
+            .env("CLAUDE_CONFIG_DIR", config)
+            .env("ANTHROPIC_AUTH_TOKEN", token)
+            .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+            .env("CLAUDE_CODE_MAX_RETRIES", "0")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .args([
+                "-p",
+                "--bare",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "host.json",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+                "--permission-mode",
+                "dontAsk",
+                "--tools",
+                "",
+            ])
+            .arg("--allowedTools")
+            .arg(tools(true))
+            .arg("--disallowedTools")
+            .arg(tools(false))
+            .arg("--max-turns")
+            .arg(agent.max_turns.to_string())
+            .args(["--model", model]);
+        Ok(())
+    }
+
+    pub(super) fn result(code: i32, bytes: &[u8]) -> Result<String> {
+        // Error responses can contain gateway text even under subtype "success".
+        let reply: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| Error::AgentFailed)?;
+        if reply["subtype"] == "error_max_turns" {
+            return Err(Error::TurnLimit);
+        }
+        if code != 0
+            || reply["subtype"] != "success"
+            || reply["is_error"] != false
+            || !reply["permission_denials"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            return Err(Error::AgentFailed);
+        }
+        reply["result"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::AgentFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_echoes_distinguish_literal_addresses_and_ports() {
+        let ip = "10.0.0.1".parse().unwrap();
+        assert!(mentions_gateway("http://10.0.0.1:8080/", ip));
+        assert!(mentions_gateway("Gateway 10.0.0.1.", ip));
+        assert!(!mentions_gateway(
+            "110.0.0.1:8080, 10.0.0.10, 10.0.0.123",
+            ip
+        ));
+        assert!(mentions_gateway(
+            "10.0.0.1",
+            "::ffff:10.0.0.1".parse().unwrap()
+        ));
+        let ip = "fd00::1".parse().unwrap();
+        assert!(mentions_gateway("http://[fd00::1]:8080/", ip));
+        assert!(mentions_gateway("Address FD00:0::1.", ip));
+        assert!(!mentions_gateway("fd00::10, [fd00::100]:8080", ip));
+    }
 }

@@ -1,3 +1,4 @@
+mod fixtures;
 use abot_core::{Bot, Outcome, Request, Runner, digest};
 use abot_runners::OfflineRunner;
 use rustix::process::{Pid, test_kill_process};
@@ -24,7 +25,7 @@ task = "PROMPT_MARKER"
 [run]
 runner = "agent"
 kind = "batch"
-pii = true
+pii = false
 [skills]
 use = ["synthetic"]
 [access]
@@ -67,16 +68,15 @@ printf '{"skillMd":"%s/SKILL.md"}' "$dir"
     );
 }
 
-fn agent(root: &Path, host: &str, marker: &str) {
+fn agent(root: &Path) {
     let bin = root.join(BIN);
-    executable(
-        bin.join(format!("fake-{host}")),
-        include_str!("fixtures/host.sh"),
-    );
+    executable(bin.join("fake-claude"), include_str!("fixtures/host.sh"));
     fs::write(bin.join("mode"), "success\n").unwrap();
-    fs::write(root.join("suite/abot/config.toml"), format!(
-        "[agents.batch]\nhost = '{host}'\non_prem = true\n[agents.batch.attribution]\n{marker}\n"
-    )).unwrap();
+    fs::write(
+        root.join("suite/abot/config.toml"),
+        fixtures::profile(root, "claude", "CLAUDECODE = '1'", true),
+    )
+    .unwrap();
 }
 
 fn cli(root: &Path) -> Command {
@@ -138,7 +138,7 @@ fn t1_snapshot_items_and_private_output() {
         fs::write(root.join(path), "INPUT_MARKER").unwrap();
     }
     resolver(&root.join(BIN));
-    agent(root, "codex", "CODEX_THREAD_ID = 'fixture-b2'");
+    agent(root);
     let response = checked(cli(root).args(["run", "brief"]).output().unwrap(), 0);
     assert_eq!(response["status"], "success");
     assert!(response.get("items").is_none());
@@ -232,7 +232,7 @@ fn t2_seven_days_across_all_adapters() {
         assert!(status.success());
         return;
     }
-    for host in ["chat", "claude", "codex"] {
+    for host in ["chat", "claude"] {
         replay(host);
     }
 }
@@ -294,18 +294,16 @@ fn gone(pid: &str) {
 
 fn replay(host: &str) {
     let chat = host == "chat";
-    let temp = fixture(&SPEC.replace("\"agent\"", if chat { "\"chat\"" } else { "\"agent\"" }));
+    let spec = if chat {
+        SPEC.replace("agent", "chat")
+            .replace("pii = false", "pii = true")
+    } else {
+        SPEC.into()
+    };
+    let temp = fixture(&spec);
     let root = temp.path();
     if !chat {
-        agent(
-            root,
-            host,
-            if host == "claude" {
-                "CLAUDECODE = '1'"
-            } else {
-                "CODEX_THREAD_ID = 'fixture-b2'"
-            },
-        );
+        agent(root);
     }
     let runner = OfflineRunner {
         config: root.join("suite/abot/config.toml"),
@@ -345,7 +343,7 @@ fn replay(host: &str) {
                 server.join().unwrap();
             } else {
                 let log = fs::read_to_string(&launches).unwrap();
-                assert_eq!(log.lines().count(), 2);
+                assert_eq!(log.lines().count(), 1);
                 for line in log.lines() {
                     let mut fields = line.split('|');
                     gone(fields.next().unwrap());
