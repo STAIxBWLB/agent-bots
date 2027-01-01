@@ -13,7 +13,9 @@ use std::time::SystemTime;
 fn next_step(error: Error) -> &'static str {
     match error {
         Error::BotNotFound => "Check the workspace and the id in .abot/bots/<id>.toml.",
-        Error::ForbiddenCommands => "Check access.allow_cmds against the runner allowlist.",
+        Error::ForbiddenCommands => {
+            "Omit access.allow_cmds or leave it empty. Bots cannot run shell commands."
+        }
         Error::ForbiddenTools => "Check access.mcp_tools against the runner allowlist.",
         Error::InvalidDeclaration => "Check the bot id, TOML schema, runner settings and limits.",
         Error::ConfirmationRequired => {
@@ -36,7 +38,7 @@ fn next_step(error: Error) -> &'static str {
         }
         Error::TurnLimit => "Check the model request count against max_turns.",
         Error::InvalidProfile => {
-            "Check the run kind and matching profile in the suite abot/config.toml."
+            "Check the run kind and matching profile in the suite abot/config.toml. Agents support only Claude Code. Check the binary path, owner and permissions. The path must be absolute and point to an executable owned by you or root with no group or other write access."
         }
         Error::Busy => "Retry after the current run finishes.",
         Error::CleanupFailed => {
@@ -61,7 +63,7 @@ fn next_step(error: Error) -> &'static str {
             "The key file is missing, unsafe or malformed. Set key_file in the suite profile to the absolute path of a regular file, not a link, that you own with mode 0600 and that holds 1 to 4096 visible ASCII characters."
         }
         Error::InvalidOutput => {
-            "Check the runner response format and nonempty text output. A reply that contains the configured key is also refused."
+            "Check the response format and return nonempty text without the configured key. For agent runs, also remove the gateway address (including the IP alone) and the key file path."
         }
         Error::OutputTooLarge => "Reduce the response to fit the wire and artifact limits.",
     }

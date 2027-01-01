@@ -69,6 +69,8 @@ case "$mode" in
   unauthorized) code=1; error=true; result="SERVER_MARKER $ANTHROPIC_BASE_URL $ANTHROPIC_AUTH_TOKEN INPUT_MARKER" ;;
   key) result="text $ANTHROPIC_AUTH_TOKEN" ;;
   address) result="text $ANTHROPIC_BASE_URL" ;;
+  bare-ip) result="Gateway 127.0.0.1." ;;
+  other-hosts) result="127.0.0.10 and 127.0.0.123:9876" ;;
   key-file) result="text ${bin%/suite/abot/fixtures}/synthetic-key-file" ;;
   success|write-first) ;;
   *) exit 1 ;;

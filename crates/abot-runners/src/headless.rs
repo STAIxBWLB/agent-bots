@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -137,14 +137,28 @@ impl Profile {
         )?;
         let text = claude::result(code, &bytes)?;
         if text.contains(&token)
-            || text.contains(&address.to_string())
-            || text.contains(&address.ip().to_string())
+            || mentions_gateway(&text, address.ip())
             || text.contains(key_file.to_str().ok_or(Error::InvalidProfile)?)
         {
             return Err(Error::InvalidOutput);
         }
         Ok(text)
     }
+}
+
+fn mentions_gateway(text: &str, gateway: IpAddr) -> bool {
+    let gateway = gateway.to_canonical();
+    let literal = gateway.to_string();
+    // Distinguish complete addresses that share a prefix. For malformed
+    // fragments, keep refusing a literal echo rather than guessing its bounds.
+    text.split(|c: char| match gateway {
+        IpAddr::V4(_) => !(c.is_ascii_digit() || c == '.'),
+        IpAddr::V6(_) => !(c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+    })
+    .any(|part| match part.trim_matches('.').parse::<IpAddr>() {
+        Ok(ip) => ip == gateway,
+        Err(_) => part.contains(&literal),
+    })
 }
 
 mod claude {
@@ -233,5 +247,29 @@ mod claude {
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned)
             .ok_or(Error::AgentFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_echoes_distinguish_literal_addresses_and_ports() {
+        let ip = "10.0.0.1".parse().unwrap();
+        assert!(mentions_gateway("http://10.0.0.1:8080/", ip));
+        assert!(mentions_gateway("Gateway 10.0.0.1.", ip));
+        assert!(!mentions_gateway(
+            "110.0.0.1:8080, 10.0.0.10, 10.0.0.123",
+            ip
+        ));
+        assert!(mentions_gateway(
+            "10.0.0.1",
+            "::ffff:10.0.0.1".parse().unwrap()
+        ));
+        let ip = "fd00::1".parse().unwrap();
+        assert!(mentions_gateway("http://[fd00::1]:8080/", ip));
+        assert!(mentions_gateway("Address FD00:0::1.", ip));
+        assert!(!mentions_gateway("fd00::10, [fd00::100]:8080", ip));
     }
 }

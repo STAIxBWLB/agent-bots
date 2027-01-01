@@ -51,9 +51,16 @@ fn clean(bytes: &[u8]) {
     assert!(
         !data.contains("SYNTHETIC_TOKEN")
             && !data.contains("synthetic-key-file")
-            && !data.contains("127.0.0.1:9876")
+            && !data.contains("127.0.0.1")
     );
     assert!(!data.contains("MARKER") && !data.contains("fixture-b2") && !data.contains("스레드"));
+}
+
+fn assert_hint(diagnostic: &Value, required: &[&str]) {
+    let hint = diagnostic["next"].as_str().unwrap();
+    for term in required {
+        assert!(hint.contains(term), "missing {term} in diagnostic");
+    }
 }
 
 fn checked(out: Output, code: i32) -> Vec<u8> {
@@ -122,13 +129,14 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
             .env("CODEX_THREAD_ID", "wrong");
         c
     }
-    fn run(&self, code: i32) -> Value {
-        let out = self
-            .command()
+    fn run_output(&self) -> Output {
+        self.command()
             .args(["run", "brief", "--json"])
             .output()
-            .unwrap();
-        serde_json::from_slice(&checked(out, code)).unwrap()
+            .unwrap()
+    }
+    fn run(&self, code: i32) -> Value {
+        serde_json::from_slice(&checked(self.run_output(), code)).unwrap()
     }
     fn enable(&self) {
         let bot = Bot::load(self.root(), "brief").unwrap();
@@ -309,10 +317,11 @@ fn t2_launch_requires_native_attribution_safe_grants_and_route() {
                 };
                 f.write(".abot/bots/brief.toml", &spec);
                 let invalid = f.command().args(["validate", "brief"]).output().unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&checked(invalid, 1)).unwrap()["reason"],
-                    reason
-                );
+                let diagnostic: Value = serde_json::from_slice(&checked(invalid, 1)).unwrap();
+                assert_eq!(diagnostic["reason"], reason);
+                if reason == "forbidden_commands" {
+                    assert_hint(&diagnostic, &["allow_cmds", "empty"]);
+                }
                 assert_eq!(f.run(1)["reason"], reason);
                 f.launches(0);
             }
@@ -704,7 +713,15 @@ fn agent_preflight_refuses_before_prompt_or_request() {
             _ => {}
         }
         f.write("suite/abot/config.toml", &profile);
-        assert_eq!(f.run(1)["reason"], reason, "{case}");
+        let out = f.run_output();
+        if case == "writable" {
+            assert_hint(
+                &serde_json::from_slice(&out.stderr).unwrap(),
+                &["Claude", "binary", "owner", "permissions"],
+            );
+        }
+        let receipt: Value = serde_json::from_slice(&checked(out, 1)).unwrap();
+        assert_eq!(receipt["reason"], reason, "{case}");
         assert_eq!(f.root().join("resolver-calls").exists(), resolved, "{case}");
         assert_eq!(bin.join("probed").exists(), probed, "{case}");
         assert!(!bin.join("launches").exists());
@@ -751,11 +768,20 @@ fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
         ("key", "invalid_output"),
         ("key-file", "invalid_output"),
         ("address", "invalid_output"),
+        ("bare-ip", "invalid_output"),
     ] {
         let f = Fixture::new();
         f.profile("claude", HOSTS[0].1, true, mode);
         f.enable();
-        let receipt = f.run(i32::from(!reason.is_empty()));
+        let out = f.run_output();
+        if reason == "invalid_output" {
+            assert_hint(
+                &serde_json::from_slice(&out.stderr).unwrap(),
+                &["configured key", "gateway address", "key file path"],
+            );
+        }
+        let receipt: Value =
+            serde_json::from_slice(&checked(out, i32::from(!reason.is_empty()))).unwrap();
         let artifact = f.root().join("out/brief.md");
         if reason.is_empty() {
             assert_eq!(receipt["status"], "success");
@@ -850,4 +876,16 @@ fn resolves_the_installer_link_once_for_both_launches() {
     assert_eq!(f.run(0)["status"], "success");
     assert!(!bin.join("installed").exists());
     f.launches(1);
+}
+
+#[test]
+fn gateway_prefix_in_other_addresses_is_not_a_secret() {
+    let f = Fixture::new();
+    f.profile("claude", HOSTS[0].1, true, "other-hosts");
+    f.enable();
+    assert_eq!(f.run(0)["status"], "success");
+    assert_eq!(
+        fs::read_to_string(f.root().join("out/brief.md")).unwrap(),
+        "127.0.0.10 and 127.0.0.123:9876"
+    );
 }
