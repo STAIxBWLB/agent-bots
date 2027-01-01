@@ -44,30 +44,49 @@ Run `abot validate brief`, inspect the declaration, then use its SHA-256 with `a
 - Keep `.abot/state/` out of version control. It holds locks, confirmations, counters, checkpoints and JSON receipts under `runs/`. Only verified output followed by a saved receipt advances the checkpoint. A crash before the receipt is saved can replay the input.
 - Path checks assume a trusted local workspace and resolver. They do not provide OS isolation against concurrent filesystem mutation.
 
-# Offline agent runs
+# Run Claude Code as an agent
 
-The [B2 integration tests](tests/b2.rs) install a synthetic resolver and [fixture](tests/fixtures/host.sh) in a disposable suite. Run them with `cargo test --locked -p abot-cli --test b2 -- --test-threads=2`. Keep the suite and workspace local and trusted. This fixture protocol does not sandbox executables or use live provider CLIs.
+Use a trusted Claude Code installation and non-private input. **The host runs as the current user without an operating system sandbox. The key is in the host's environment. Network egress has not been checked.** The gateway uses plain HTTP. A private working directory and disabled tools do not restrict what the executable itself can do.
 
-Set `run.runner = "agent"` in the declaration. B2 permits a subset of the four read tools below and the exact command `atask list`. The host receives only the declared subset as JSON. These entries do not authorize the parent to run commands. Choose one fixture in the separate suite profile for the declared run kind.
+Set `run.runner = "agent"`, `run.kind = "batch"` and `run.pii = false` in the bot declaration. Set `limits.max_turns` to the maximum number of model requests. List only the read-only tools you need in `access.mcp_tools`, for example `["abot_show"]`. Omit `access.allow_cmds` or use an empty list. Validation rejects commands, including `atask list`, with `forbidden_commands`. Agent runs refuse `pii = true` with `private_input_unsupported` even when the profile says `on_prem = true`.
+
+Use a matching profile in `$ASUITE_HOME/abot/config.toml`. These values are synthetic.
 
 ```toml
 [agents.batch]
 host = "claude"
+binary = "/absolute/path/to/claude"
+version = "2.1.358"
+address = "127.0.0.1:18080"
+model = "synthetic"
+key_file = "/absolute/path/to/key"
 on_prem = true
-[agents.batch.attribution]
-CLAUDECODE = "1"
+attribution = { CLAUDECODE = "1" }
 ```
 
-- To exercise Codex, use `host = "codex"` and replace the attribution entry with `CODEX_THREAD_ID = "fixture-b2"`. Supply exactly one matching native marker. B2 accepts any nonempty thread identifier without whitespace, including non-ASCII ones, matching the ahub identity check. For private input the selected profile must be on premises.
-- The only host paths are `abot/fixtures/fake-claude` and `abot/fixtures/fake-codex` under the suite home. Each run gets a fresh temporary working directory and home. The parent supplies the host configuration via `--settings` or `--config`, synthetic input via `--input`, and a one-based turn number via `--turn`.
-- Each process returns one JSON object, either `{"status":"continue"}` to request a new turn or `{"status":"done","text":"..."}` to finish. The parent limits process launches to `max_turns` and applies one deadline across skill resolution and all turns. The core verifies and publishes the artifact with the same policy as chat.
-- During skill resolution or a headless turn, SIGINT, SIGTERM and SIGHUP stop the child process group. The CLI removes temporary host files, records an interrupted attempt and exits 1. Check bot status before retrying. `abot run` handles these signals even if it inherits them as ignored, so `nohup` does not protect a run from SIGHUP.
+- Use the chat address and key file rules above. Agent profiles require a key file even on loopback. Subscription logins are unsupported. Supply exactly one native attribution marker. Codex profiles are refused with `invalid_profile` after the marker check.
+- After resolving the skill, `abot` resolves the absolute executable path once, following installer links. The target must be a regular executable owned by the current user or root with no group or other write permission. The version probe runs with a cleared environment. A mismatch returns `host_version_mismatch` before the key file is read.
+- One Claude Code process runs the full tool loop with `--bare`, `--max-turns`, no retries and no session persistence. Its working directory, home, configuration and temporary files are private to the run. It receives the gateway and key through `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`. The parent passes the skill, task and inputs on standard input and publishes the artifact itself.
+- Built-in shell and file tools are disabled. Only declared tools on the bundled `abot mcp` server are allowed. An empty tool list configures no server. A permission denial, host error or busy gateway fails the attempt and counts toward `pause_after_failures`. The next scheduled run can retry if the bot is still enabled and within its limits.
+- One `timeout_sec` deadline covers skill resolution, the version probe and the host. Reaching the model request limit returns `turn_limit`. Failure leaves the checkpoint and any prior artifact unchanged. Host error text is discarded. Replies containing the key, key path or gateway address are refused.
+
+## Check a host version
+
+The [B2 tests](tests/b2.rs) use a [fake host](tests/fixtures/host.sh). The [opt-in conformance test](tests/b3d.rs) uses the installed executable, a temporary home, synthetic credentials and a loopback stub. CI skips it. Before changing a version pin, set the synthetic test profile in [tests/fixtures/mod.rs](tests/fixtures/mod.rs) to the candidate version and rerun conformance against that executable. Check the exact tools, authentication header, request limit, failure handling and files left after termination.
+
+```sh
+ABOT_CLAUDE_BIN=/absolute/path/to/claude CARGO_BUILD_JOBS=2 dot admit -- cargo test --locked -p abot-cli --test b3d -- --ignored --test-threads=2
+```
+
+## Interruptions and quotas
+
+- During skill resolution, the version check or host execution, SIGINT, SIGTERM and SIGHUP stop the child process group. The CLI removes temporary host files, records an interrupted attempt and exits 1. Check bot status before retrying. `abot run` handles these signals even if it inherits them as ignored, so `nohup` does not protect a run from SIGHUP.
 - A clock rollback cannot replenish the daily quota. Only a later UTC day starts a new allowance.
 
 # Recovery after a forced kill
 
-- If SIGKILL ends `abot run` during skill resolution or a host turn, a short-lived guard holds the lock while it signals the process group at roughly 1 ms intervals for up to about 50 ms. A concurrent run may exit 75. This cannot cover a host that leaves its group or a kill that also stops the guard.
-- Private input may remain in an owner-only `abot-` directory in system temporary storage outside the workspace. The next `run` or `enable` removes it before reading the declaration, even if the workspace moved or `TMPDIR` changed. If removal is refused, inspect `private_dir` in `.abot/state/<id>.json` locally. Verify the directory belongs to this user and bot, is not a link and has mode `0700`. Correct the entry or permissions before retrying. Keep the path private.
+- If SIGKILL ends `abot run` during skill resolution, the version check or host execution, a short-lived guard holds the lock while it signals the process group at roughly 1 ms intervals for up to about 50 ms. A concurrent run may exit 75. This cannot cover a host that leaves its group or a kill that also stops the guard.
+- Host files may remain in an owner-only `abot-` directory in system temporary storage outside the workspace. The next `run` or `enable` removes it before reading the declaration, even if the workspace moved or `TMPDIR` changed. If removal is refused, inspect `private_dir` in `.abot/state/<id>.json` locally. Verify the directory belongs to this user and bot, is not a link and has mode `0700`. Correct the entry or permissions before retrying. Keep the path private.
 - Once confirmed, the bot removes its staging files in state and the currently declared output directory. A chat or agent attempt with no receipt gets an `interrupted` receipt at its original time. It counts once against quota and the pause limit. `run` then applies the usual limits. Explicit `enable` resets failures and resumes the bot.
 - If a signal ends a chat run during the HTTP request, the next `run` or `enable` removes the empty temporary home and records one `interrupted` failure for the reserved attempt.
 - Even when cleanup fails, the bot saves the actual outcome and blocks further runs until cleanup succeeds. After cleanup and confirmation, recovery uses the existing receipt to restore the checkpoint and reset failures on success or count one failure, without adding a second receipt for that attempt.
@@ -89,7 +108,7 @@ Run `abot compare brief --reference reference.jsonl --utc-offset +09:00`. Use a 
 
 # Read-only status
 
-Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. Use `tools/list` to discover the four tools and `tools/call` to call one. No status request creates state or launches a runner.
+Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. From another directory, use `abot mcp --root /absolute/path/to/workspace`. Use `tools/list` to discover the four tools and `tools/call` to call one. No status request creates state or launches a runner.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
