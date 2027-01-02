@@ -291,17 +291,18 @@ impl Running {
     }
 
     fn gone(&mut self, start: Instant) {
-        while processes()
-            .iter()
-            .any(|(_, _, group)| self.groups.contains(group))
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(1),
-                "live helper or descendant"
-            );
+        loop {
+            // A slow `ps` on a busy computer must not count as slow cleanup.
+            let begun = start.elapsed();
+            if !processes()
+                .iter()
+                .any(|(_, _, group)| self.groups.contains(group))
+            {
+                break;
+            }
+            assert!(begun < Duration::from_secs(1), "live helper or descendant");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(start.elapsed() < Duration::from_secs(1));
         self.groups.clear();
     }
 

@@ -221,16 +221,18 @@ impl<'a> Relay<'a> {
         let mut chunk = [0; 8192];
         let mut from = 0;
         loop {
-            if let Some(end) = bytes[from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                let rest = bytes.split_off(from + end + 4);
-                bytes.truncate(from + end);
+            let end = bytes[from..].windows(4).position(|w| w == b"\r\n\r\n");
+            from = end.map_or(bytes.len().saturating_sub(3), |end| from + end);
+            // `from` is now the length of the head, or the least it can still be.
+            if from > MAX_HEAD {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if end.is_some() {
+                let rest = bytes.split_off(from + 4);
+                bytes.truncate(from);
                 let head = String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData)?;
                 return Ok((head, rest));
             }
-            if bytes.len() > MAX_HEAD {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            from = bytes.len().saturating_sub(3);
             match self.read(stream, &mut chunk)? {
                 0 => return Err(ErrorKind::UnexpectedEof.into()),
                 n => bytes.extend_from_slice(&chunk[..n]),
@@ -489,10 +491,49 @@ mod tests {
     }
 
     #[test]
+    fn the_head_limit_does_not_depend_on_how_the_reply_is_split() {
+        for (size, status) in [(MAX_HEAD, "200"), (MAX_HEAD + 1, "502")] {
+            let start = "HTTP/1.1 200 OK\r\nX-Long: ";
+            let head = format!("{start}{}", "x".repeat(size - start.len()));
+            let reply = format!("{head}\r\n\r\n");
+            // Split before, inside and after the blank line that ends the head.
+            for split in [size - 1, size, size + 1, size + 3, size + 4] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let relay = Relay::start(listener.local_addr().unwrap(), "REAL_KEY", 1).unwrap();
+                let (first, last) = reply.as_bytes().split_at(split);
+                let answer = relay
+                    .serve(|| {
+                        Ok(scope(|scope| {
+                            scope.spawn(|| {
+                                let (mut stream, _) = listener.accept().unwrap();
+                                let mut bytes = Vec::new();
+                                let mut chunk = [0; 4096];
+                                while !bytes.ends_with(b"END") {
+                                    let n = stream.read(&mut chunk).unwrap();
+                                    bytes.extend_from_slice(&chunk[..n]);
+                                }
+                                // The relay may already have refused the first part.
+                                let _ = stream.write_all(first);
+                                sleep(Duration::from_millis(30));
+                                let _ = stream.write_all(last);
+                            });
+                            post(&relay, HEAD, "bodyEND")
+                        }))
+                    })
+                    .unwrap();
+                assert!(
+                    answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{size} {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_denied_port_is_not_a_state_error() {
         let gateway = "127.0.0.1:1".parse().unwrap();
-        // No machine has this documentation address, so the bind fails.
-        let address = "203.0.113.1:0".parse().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = occupied.local_addr().unwrap();
         let refused = Relay::listen(address, gateway, "REAL_KEY", 1).err();
         assert!(matches!(refused, Some(Refusal::RelayUnavailable)));
     }

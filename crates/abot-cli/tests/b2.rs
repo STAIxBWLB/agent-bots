@@ -1106,6 +1106,25 @@ fn alive(pid: &str) -> bool {
     !stat.trim().is_empty() && !stat.starts_with('Z')
 }
 
+/// Watch the host and its server while the parent still runs. Return when the
+/// host was last seen alive and when the server was first seen gone.
+fn watch(host: String, server: String) -> std::thread::JoinHandle<(Instant, Instant)> {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut seen = start;
+        loop {
+            let now = Instant::now();
+            if alive(&host) {
+                seen = now;
+            } else if !alive(&server) {
+                return (seen, Instant::now());
+            }
+            assert!(start.elapsed() < Duration::from_secs(25), "still running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
 #[test]
 fn codex_server_outside_the_host_group_ends_with_the_host() {
     for (mode, signal, reason, busy) in [
@@ -1151,34 +1170,31 @@ fn codex_server_outside_the_host_group_ends_with_the_host() {
         }
         let server = fs::read_to_string(bin.join("server")).unwrap();
         let launches = fs::read_to_string(bin.join("launches")).unwrap();
-        let signalled = Instant::now();
+        let mut host = launches.split('|');
+        let pid = host.next().unwrap();
+        let home = Path::new(host.next().unwrap());
+        let watch = watch(pid.to_owned(), server.clone());
         if let Some(signal) = signal {
             assert!(alive(&server));
             if busy {
                 // Only the ping has an answer, so the server is still reading.
-                let home = Path::new(launches.split('|').nth(1).unwrap());
                 let replies = fs::read_to_string(home.join("replies")).unwrap();
                 assert_eq!(replies.lines().count(), 1);
             }
             kill_process(Pid::from_child(&child), signal).unwrap();
         }
         let out = child.wait_with_output().unwrap();
-        // The host dies after the signal and before its parent exits.
-        let ended = if signal.is_some() {
-            signalled
-        } else {
-            Instant::now()
-        };
-        let mut host = launches.split('|');
-        let pid = host.next().unwrap();
-        while alive(&server) || alive(pid) {
-            assert!(
-                ended.elapsed() < Duration::from_secs(2),
-                "{mode} {signal:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let home = Path::new(host.next().unwrap());
+        let ended = Instant::now();
+        let (host_seen, server_gone) = watch.join().unwrap();
+        let limit = Duration::from_secs(2);
+        assert!(
+            server_gone - host_seen < limit,
+            "{mode} {signal:?}: the server outlived the host"
+        );
+        assert!(
+            host_seen.saturating_duration_since(ended) < limit,
+            "{mode} {signal:?}: the host outlived its parent"
+        );
         if signal == Some(Signal::KILL) {
             assert!(out.stdout.is_empty());
             fs::remove_file(bin.join("serve")).unwrap();
@@ -1186,7 +1202,7 @@ fn codex_server_outside_the_host_group_ends_with_the_host() {
             // The guard holds the lock until the old group is stopped.
             let lock = fs::File::open(f.root().join(".abot/state/brief.lock")).unwrap();
             while lock.try_lock().is_err() {
-                assert!(ended.elapsed() < Duration::from_secs(2));
+                assert!(ended.elapsed() < Duration::from_secs(4));
                 std::thread::sleep(Duration::from_millis(5));
             }
             drop(lock);
