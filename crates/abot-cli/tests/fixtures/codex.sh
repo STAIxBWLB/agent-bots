@@ -8,6 +8,26 @@ if test "$1" = --version; then
     echo 'codex-cli 0.180.0'
     exit
 fi
+if test "$1" = mcp; then
+    test "$*" = "mcp list --json"
+    test -z "${ABOT_GATEWAY_KEY-}${CODEX_THREAD_ID-}${TEST_SECRET-}"
+    test "$HOME" -ef "$PWD"
+    test "$CODEX_HOME" = "$HOME/config"
+    read -r mode < "$bin/mode"
+    list=
+    if grep -q '^\[mcp_servers.abot\]$' "$CODEX_HOME/config.toml"; then
+        list='{"name":"abot","enabled":true}'
+    fi
+    case "$mode" in
+      server-extra) list="${list:+$list,}{\"name\":\"other\",\"enabled\":true}" ;;
+      server-disabled) list="${list:+$list,}{\"name\":\"other\",\"enabled\":false}" ;;
+      server-none) list= ;;
+      server-invalid) list='{' ;;
+    esac
+    echo "[$list]"
+    test "$mode" != server-exit
+    exit
+fi
 test "$*" = "exec --strict-config --ephemeral --skip-git-repo-check --ignore-rules --json -"
 printf '%s|%s|codex\n' "$$" "$HOME" >> "$bin/launches"
 test "$HOME" -ef "$PWD"
@@ -46,6 +66,7 @@ read -r mode < "$bin/mode"
 address=$(sed -n 's/^base_url = "\(.*\)"$/\1/p' "$CODEX_HOME/config.toml")
 item() { printf '{"type":"item.%s","item":{"id":"item_%s","type":"%s"}}\n' "$1" "$2" "$3"; }
 say() { printf '{"type":"item.completed","item":{"id":"item_%s","type":"agent_message","text":"%s"}}\n' "$1" "$2"; }
+phase() { printf '{"type":"item.completed","item":{"id":"item_%s","type":"agent_message","phase":"%s","text":"%s"}}\n' "$1" "$2" "$3"; }
 call() { item started "$1" mcp_tool_call; item completed "$1" mcp_tool_call; }
 completed='{"type":"turn.completed","usage":{}}'
 failed=$(printf '{"type":"turn.failed","error":{"message":"SERVER_MARKER %s"}}' "$address")
@@ -55,7 +76,12 @@ item completed 0 error
 echo '{"type":"turn.started"}'
 item completed 1 reasoning
 case "$mode" in
-  success) say 2 COMMENT; call 3; say 4 DRAFT; say 5 RESPONSE_MARKER; echo "$completed" ;;
+  success|server-disabled) say 2 COMMENT; call 3; say 4 RESPONSE_MARKER; echo "$completed" ;;
+  two-messages) say 2 DRAFT; say 3 RESPONSE_MARKER; echo "$completed" ;;
+  continued) say 2 DRAFT; say 3 DRAFT; say 4 RESPONSE_MARKER; echo "$completed" ;;
+  phased) phase 2 commentary COMMENT; phase 3 final_answer RESPONSE_MARKER; echo "$completed" ;;
+  commentary) phase 2 commentary RESPONSE_MARKER; echo "$completed" ;;
+  partial) phase 2 partial_answer RESPONSE_MARKER; echo "$completed" ;;
   no-call) say 2 RESPONSE_MARKER; echo "$completed" ;;
   no-newline) say 2 RESPONSE_MARKER; printf %s "$completed" ;;
   exhaust) n=2; while :; do call "$n"; n=$((n+1)); done ;;

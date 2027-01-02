@@ -81,11 +81,11 @@ fn request(stream: &TcpStream, codex: bool, tools: &[&str]) -> Value {
         .flat_map(|t| {
             let name = t["name"].as_str().unwrap().to_owned();
             match t["tools"].as_array() {
-                Some(group) => group
+                Some(group) if codex => group
                     .iter()
                     .map(|t| format!("{name}.{}", t["name"].as_str().unwrap()))
                     .collect(),
-                None => vec![name],
+                _ => vec![name],
             }
         })
         .collect::<Vec<_>>();
@@ -99,14 +99,16 @@ fn answer(mut stream: TcpStream, status: &str, content_type: &str, body: &str) {
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
 }
 
-fn respond_codex(stream: TcpStream, turn: usize, tool: bool) {
-    let item = if tool {
+fn respond_codex(stream: TcpStream, turn: usize, mode: &str) {
+    let item = if mode == "limit" {
         json!({"type":"function_call","id":format!("fc_{turn}"),"call_id":format!("call_{turn}"),
             "namespace":"mcp__abot","name":"abot_show","arguments":r#"{"id":"brief"}"#})
     } else {
         json!({"type":"message","id":format!("msg_{turn}"),"role":"assistant",
+            "phase": if mode == "commentary" { "commentary" } else { "final_answer" },
             "content":[{"type":"output_text","text":"Synthetic answer"}]})
     };
+    let last = mode != "continued" || turn == 3;
     let id = format!("resp_{turn}");
     let usage = json!({"input_tokens":8,"input_tokens_details":null,
         "output_tokens":4,"output_tokens_details":null,"total_tokens":12});
@@ -115,7 +117,7 @@ fn respond_codex(stream: TcpStream, turn: usize, tool: bool) {
         &[
             json!({"type":"response.created","response":{"id":id}}),
             json!({"type":"response.output_item.done","output_index":0,"item":item}),
-            json!({"type":"response.completed","response":{"id":id,"usage":usage}}),
+            json!({"type":"response.completed","response":{"id":id,"usage":usage,"end_turn":last}}),
         ],
     );
 }
@@ -223,6 +225,8 @@ fn pinned_codex_against_loopback() {
         ("success", "gpt-6.3-astra"),
         ("no-tools", "gpt-5.5"),
         ("limit", "gpt-5.5"),
+        ("continued", "synthetic"),
+        ("commentary", "synthetic"),
         ("unauthorized", "synthetic"),
         ("killed", "synthetic"),
         ("no-server", "synthetic"),
@@ -344,7 +348,7 @@ fn conformance(host: &str, mode: &str, model: &str) {
         let post = request(&stream, codex, tools);
         assert_eq!(post["model"], model);
         no_key(&private);
-        if count == 2 {
+        if count == 2 && mode == "limit" {
             let (field, result) = if codex {
                 ("input", "function_call_output")
             } else {
@@ -369,7 +373,7 @@ fn conformance(host: &str, mode: &str, model: &str) {
                     &body.to_string(),
                 );
             }
-            _ if codex => respond_codex(stream, count, mode == "limit"),
+            _ if codex => respond_codex(stream, count, mode),
             _ => respond(stream, count, mode == "limit" && count <= 2),
         }
     }
@@ -389,6 +393,7 @@ fn conformance(host: &str, mode: &str, model: &str) {
         }
     }
     match (codex, mode) {
+        (true, "continued") => assert_eq!(count, 3, "{output:?}"),
         (true, "limit") => assert!(count >= 2, "{output:?}"),
         // Codex stops before the request. Claude Code sends one without tools.
         (true, "no-server") => assert_eq!(count, 0, "{output:?}"),
@@ -418,7 +423,7 @@ fn conformance(host: &str, mode: &str, model: &str) {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(
                 receipt["reason"],
-                if mode == "limit" {
+                if matches!(mode, "limit" | "continued") {
                     "turn_limit"
                 } else {
                     "agent_failed"

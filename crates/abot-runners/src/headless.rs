@@ -125,7 +125,7 @@ impl Profile {
             .as_deref()
             .ok_or(Error::CredentialUnavailable)?;
         let token = super::read_key(key_file)?;
-        let mut command = Command::new(executable);
+        let mut command = Command::new(&executable);
         command
             .env_clear()
             .current_dir(home)
@@ -139,6 +139,9 @@ impl Profile {
             Host::Codex => codex::configure,
         };
         configure(&mut command, home, agent, &self.model, address, &token)?;
+        if matches!(self.host, Host::Codex) {
+            codex::check_servers(&executable, home, agent, deadline, request.lock)?;
+        }
         let input = json!({"skill":skill,"task":request.task,"input":request.input}).to_string();
         let mut turn = codex::Turn::default();
         let (code, bytes) = super::process::capture(
@@ -462,10 +465,50 @@ mod codex {
         Ok(())
     }
 
+    /// Codex merges system settings into the private ones, so another MCP server
+    /// can be present. Check the result before any prompt is sent.
+    pub(super) fn check_servers(
+        executable: &Path,
+        home: &Path,
+        agent: &Agent<'_>,
+        deadline: Instant,
+        lock: &fs::File,
+    ) -> Result<()> {
+        let mut list = Command::new(executable);
+        list.env_clear()
+            .current_dir(home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("TMPDIR", home.join("tmp"))
+            .env("CODEX_HOME", home.join("config"))
+            .args(["mcp", "list", "--json"]);
+        let (code, bytes) =
+            super::super::process::capture(&mut list, &[], deadline, MAX_INPUT, lock, &mut |_| {
+                Ok(())
+            })?;
+        let servers: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| Error::AgentFailed)?;
+        let enabled = servers
+            .iter()
+            .filter(|server| server["enabled"] != false)
+            .map(|server| server["name"].as_str())
+            .collect::<Vec<_>>();
+        let expected: &[_] = if agent.tools.is_empty() {
+            &[]
+        } else {
+            &[Some("abot")]
+        };
+        if code != 0 || enabled != expected {
+            return Err(Error::AgentFailed);
+        }
+        Ok(())
+    }
+
     /// The state of the one turn, updated with each event while the host runs.
     #[derive(Default)]
     pub(super) struct Turn {
+        // Each of these means one more request.
         items: HashSet<String>,
+        spoke: bool,
         reply: Option<String>,
         completed: bool,
     }
@@ -481,24 +524,35 @@ mod codex {
             let Some(item) = event.get("item") else {
                 return Ok(());
             };
-            match item["type"].as_str() {
+            // Codex has no request limit, so infer the requests from the items.
+            let counted = match item["type"].as_str() {
+                Some("agent_message") if event["type"] != "item.completed" => false,
                 Some("agent_message") => {
-                    if event["type"] == "item.completed" {
-                        self.reply = item["text"].as_str().map(str::to_owned);
-                    }
+                    self.reply = item["text"]
+                        .as_str()
+                        .filter(|_| matches!(item["phase"].as_str(), None | Some("final_answer")))
+                        .map(str::to_owned);
+                    // The gateway can continue a turn without a tool call.
+                    std::mem::replace(&mut self.spoke, true)
                 }
-                Some("reasoning" | "error") => {}
-                // Codex has no request limit. Every other item, known or not, is
-                // a tool call that leads to one more request. Some calls report
-                // only a start and some only an end.
+                // ponytail: a continued response without a message is not seen
+                // here. Only the deadline bounds it. An exact count needs a relay
+                // between the host and the gateway.
+                Some("reasoning" | "error") => false,
+                // Every other item, known or not, is a tool call. Some calls
+                // report only a start and some only an end.
                 _ => {
-                    let id = item["id"].as_str().ok_or(Error::AgentFailed)?;
-                    self.items.insert(id.to_owned());
-                    if self.items.len() >= max_turns as usize {
-                        return Err(Error::TurnLimit);
-                    }
                     // Text before a tool call is a comment, not the reply.
                     self.reply = None;
+                    self.spoke = false;
+                    true
+                }
+            };
+            if counted {
+                let id = item["id"].as_str().ok_or(Error::AgentFailed)?;
+                self.items.insert(id.to_owned());
+                if self.items.len() >= max_turns as usize {
+                    return Err(Error::TurnLimit);
                 }
             }
             Ok(())

@@ -957,6 +957,12 @@ fn codex_success_requires_every_condition_and_counts_every_call() {
     for (mode, reason) in [
         ("success", ""),
         ("no-call", ""),
+        ("two-messages", ""),
+        ("phased", ""),
+        ("server-disabled", ""),
+        ("continued", "turn_limit"),
+        ("commentary", "agent_failed"),
+        ("partial", "agent_failed"),
         ("no-newline", ""),
         ("exhaust", "turn_limit"),
         ("started", "turn_limit"),
@@ -1035,6 +1041,35 @@ fn codex_settings_hold_without_tools_and_with_a_hostile_model_name() {
     let models: Value = serde_json::from_slice(&models).unwrap();
     assert_eq!(models["models"].as_array().unwrap().len(), 1);
     assert_eq!(models["models"][0]["slug"], "abot-unused");
+}
+
+#[test]
+fn codex_starts_only_with_the_declared_servers() {
+    for (mode, declared) in [
+        ("server-extra", true),
+        ("server-extra", false),
+        ("server-none", true),
+        ("server-invalid", true),
+        ("server-exit", true),
+    ] {
+        let f = Fixture::new();
+        if !declared {
+            f.write(
+                ".abot/bots/brief.toml",
+                &SPEC.replace("[\"abot_show\"]", "[]"),
+            );
+        }
+        f.profile("codex", HOSTS[1].1, true, mode);
+        f.enable();
+        let out = f.run_output();
+        assert_hint(
+            &serde_json::from_slice(&out.stderr).unwrap(),
+            &["MCP servers", "/etc/codex/config.toml"],
+        );
+        let receipt: Value = serde_json::from_slice(&checked(out, 1)).unwrap();
+        assert_eq!(receipt["reason"], "agent_failed", "{mode} {declared}");
+        assert!(!f.root().join(BIN).join("launches").exists());
+    }
 }
 
 fn alive(pid: &str) -> bool {
