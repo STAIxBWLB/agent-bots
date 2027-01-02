@@ -714,10 +714,22 @@ fn agent_preflight_refuses_before_prompt_or_request() {
         }
         f.write("suite/abot/config.toml", &profile);
         let out = f.run_output();
-        if case == "writable" {
+        if reason == "invalid_profile" {
             assert_hint(
                 &serde_json::from_slice(&out.stderr).unwrap(),
-                &["Claude", "binary", "owner", "permissions"],
+                &[
+                    "address",
+                    "loopback",
+                    "private IPv4",
+                    "unique local IPv6",
+                    "zone",
+                    "model",
+                    "version",
+                    "Claude",
+                    "binary",
+                    "owner",
+                    "permissions",
+                ],
             );
         }
         let receipt: Value = serde_json::from_slice(&checked(out, 1)).unwrap();
@@ -753,6 +765,73 @@ fn explicit_mcp_root_reads_the_workspace_from_another_directory() {
         reply["result"]["structuredContent"]["bots"],
         json!(["brief"])
     );
+}
+
+#[test]
+fn claude_events_require_a_connected_server_and_the_declared_tools() {
+    for (mode, declared, reason) in [
+        ("success", true, ""),
+        ("success", false, ""),
+        ("stream-long", true, ""),
+        ("mcp-failed", true, "agent_failed"),
+        ("mcp-pending", true, "agent_failed"),
+        ("mcp-status", true, "agent_failed"),
+        ("mcp-none", true, "agent_failed"),
+        ("mcp-other", true, "agent_failed"),
+        ("mcp-two", true, "agent_failed"),
+        ("mcp-one", false, "agent_failed"),
+        ("mcp-two", false, "agent_failed"),
+        ("mcp-exhaust", true, "agent_failed"),
+        ("tool-missing", true, "agent_failed"),
+        ("tool-extra", true, "agent_failed"),
+        ("tool-extra", false, "agent_failed"),
+        ("init-missing", true, "agent_failed"),
+        ("init-twice", true, "agent_failed"),
+        ("result-missing", true, "agent_failed"),
+        ("result-twice", true, "agent_failed"),
+        ("result-early", true, "agent_failed"),
+        ("result-cut", true, "agent_failed"),
+        ("stream-over", true, "output_too_large"),
+    ] {
+        let f = Fixture::new();
+        if !declared {
+            f.write(
+                ".abot/bots/brief.toml",
+                &SPEC.replace("[\"abot_show\"]", "[]"),
+            );
+        }
+        f.profile("claude", HOSTS[0].1, true, "success");
+        f.enable();
+        let checkpoint = || {
+            let state = fs::read(f.root().join(".abot/state/brief.json")).unwrap();
+            serde_json::from_slice::<Value>(&state).unwrap()["checkpoint"].clone()
+        };
+        assert_eq!(f.run(0)["status"], "success");
+        let before = checkpoint();
+        assert!(before.is_string());
+        let artifact = f.root().join("out/brief.md");
+        fs::remove_file(&artifact).unwrap();
+        f.write("inputs/item", "INPUT_MARKER changed");
+        f.write(&format!("{BIN}/mode"), &format!("{mode}\n"));
+        let out = f.run_output();
+        if reason == "agent_failed" {
+            let diagnostic = serde_json::from_slice(&out.stderr).unwrap();
+            assert_hint(&diagnostic, &["abot mcp"]);
+        }
+        let receipt: Value =
+            serde_json::from_slice(&checked(out, i32::from(!reason.is_empty()))).unwrap();
+        if reason.is_empty() {
+            assert_eq!(receipt["status"], "success", "{mode}");
+            assert_eq!(fs::read(&artifact).unwrap(), b"RESPONSE_MARKER");
+            assert_ne!(checkpoint(), before);
+        } else {
+            assert_eq!(receipt["reason"], reason, "{mode} {declared}");
+            assert!(!artifact.exists(), "{mode}");
+            assert_eq!(checkpoint(), before, "{mode}");
+        }
+        let launches = fs::read_to_string(f.root().join(BIN).join("launches")).unwrap();
+        assert_eq!(launches.lines().count(), 2, "{mode}");
+    }
 }
 
 #[test]

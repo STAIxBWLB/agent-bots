@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
+// Covers every event in the tool loop. Core limits the reply separately.
+const MAX_EVENTS: usize = 16 * MAX_INPUT;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Host {
@@ -132,10 +135,10 @@ impl Profile {
             &mut command,
             input.as_bytes(),
             deadline,
-            MAX_INPUT,
+            MAX_EVENTS,
             request.lock,
         )?;
-        let text = claude::result(code, &bytes)?;
+        let text = claude::result(code, &bytes, agent.tools)?;
         if text.contains(&token)
             || mentions_gateway(&text, address.ip())
             || text.contains(key_file.to_str().ok_or(Error::InvalidProfile)?)
@@ -163,6 +166,7 @@ fn mentions_gateway(text: &str, gateway: IpAddr) -> bool {
 
 mod claude {
     use super::*;
+    use serde_json::Value;
     use std::path::Path;
 
     pub(super) fn configure(
@@ -210,7 +214,8 @@ mod claude {
                 "host.json",
                 "--no-session-persistence",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--permission-mode",
                 "dontAsk",
                 "--tools",
@@ -226,10 +231,26 @@ mod claude {
         Ok(())
     }
 
-    pub(super) fn result(code: i32, bytes: &[u8]) -> Result<String> {
+    pub(super) fn result(code: i32, bytes: &[u8], declared: &[String]) -> Result<String> {
+        let events = serde_json::Deserializer::from_slice(bytes)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::AgentFailed)?;
+        let inits = events
+            .iter()
+            .filter(|event| event["type"] == "system" && event["subtype"] == "init")
+            .collect::<Vec<_>>();
+        let ([init], Some((reply, earlier))) = (inits.as_slice(), events.split_last()) else {
+            return Err(Error::AgentFailed);
+        };
+        if reply["type"] != "result" || earlier.iter().any(|event| event["type"] == "result") {
+            return Err(Error::AgentFailed);
+        }
+        // The host still answers and reports success when its MCP server is missing.
+        if !ready(init, declared) {
+            return Err(Error::AgentFailed);
+        }
         // Error responses can contain gateway text even under subtype "success".
-        let reply: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|_| Error::AgentFailed)?;
         if reply["subtype"] == "error_max_turns" {
             return Err(Error::TurnLimit);
         }
@@ -247,6 +268,28 @@ mod claude {
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned)
             .ok_or(Error::AgentFailed)
+    }
+
+    pub(super) fn ready(init: &Value, declared: &[String]) -> bool {
+        let (Some(servers), Some(tools)) =
+            (init["mcp_servers"].as_array(), init["tools"].as_array())
+        else {
+            return false;
+        };
+        let connected = match servers.as_slice() {
+            [] => declared.is_empty(),
+            [server] => {
+                !declared.is_empty() && server["name"] == "abot" && server["status"] == "connected"
+            }
+            _ => false,
+        };
+        let expected = declared
+            .iter()
+            .map(|name| Value::from(format!("mcp__abot__{name}")))
+            .collect::<Vec<_>>();
+        connected
+            && tools.iter().all(|tool| expected.contains(tool))
+            && expected.iter().all(|tool| tools.contains(tool))
     }
 }
 
@@ -271,5 +314,20 @@ mod tests {
         assert!(mentions_gateway("http://[fd00::1]:8080/", ip));
         assert!(mentions_gateway("Address FD00:0::1.", ip));
         assert!(!mentions_gateway("fd00::10, [fd00::100]:8080", ip));
+    }
+
+    #[test]
+    fn claude_init_lists_exactly_the_declared_tools() {
+        let declared = ["abot_list".to_owned(), "abot_show".to_owned()];
+        let ready = |tools: &[&str]| {
+            let init = serde_json::json!({
+                "mcp_servers": [{"name": "abot", "status": "connected"}],
+                "tools": tools,
+            });
+            claude::ready(&init, &declared)
+        };
+        assert!(ready(&["mcp__abot__abot_list", "mcp__abot__abot_show"]));
+        assert!(ready(&["mcp__abot__abot_show", "mcp__abot__abot_list"]));
+        assert!(!ready(&["mcp__abot__abot_show"]));
     }
 }

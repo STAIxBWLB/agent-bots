@@ -65,7 +65,8 @@ case "$0" in
             /bin/mkdir blocked
             : > blocked/item
             /bin/chmod 0500 blocked
-            echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}'
+            echo '{"type":"system","subtype":"init","mcp_servers":[],"tools":[]}'
+            echo '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}'
             exit
         fi
         if [ "$mode" = retry ]; then
@@ -73,7 +74,8 @@ case "$0" in
                 read -r group < "$dir/previous"
                 /bin/ps -axo pgid=,stat= | /usr/bin/awk -v old="$group" '$1 == old && $2 !~ /^Z/ {exit 1}'
             fi
-            echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}'
+            echo '{"type":"system","subtype":"init","mcp_servers":[],"tools":[]}'
+            echo '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}'
             exit
         fi ;;
 esac
@@ -95,7 +97,8 @@ case "$mode" in
             n=$((n+1))
         done
         [ "$mode" = normal ] || exit 1
-        echo '{"subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}' ;;
+        echo '{"type":"system","subtype":"init","mcp_servers":[],"tools":[]}'
+        echo '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"REPLY_MARKER"}' ;;
     *) exec /bin/sleep 8 ;;
 esac
 "#;
