@@ -45,7 +45,7 @@ cooldown_sec = 0
 pause_after_failures = 2
 "#;
 
-fn request(stream: &TcpStream, codex: bool, tools: Option<&[&str]>) -> Value {
+fn request(stream: &TcpStream, codex: bool, tools: &[&str]) -> Value {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -104,9 +104,7 @@ fn request(stream: &TcpStream, codex: bool, tools: Option<&[&str]>) -> Value {
             }
         })
         .collect::<Vec<_>>();
-    if let Some(tools) = tools {
-        assert_eq!(names, tools);
-    }
+    assert_eq!(names, tools);
     let prompt = &request[if codex { "input" } else { "messages" }];
     assert!(prompt.to_string().contains("INPUT_MARKER"));
     request
@@ -376,12 +374,12 @@ fn conformance(host: &str, mode: &str, model: &str) {
         count += 1;
         let tools: &[&str] = match (codex, mode) {
             (true, "no-tools") => &[CODEX_ASK],
+            // The summary that Codex requests by itself offers no tools.
+            (true, "compact") if count == 2 => &[],
             (true, _) => &CODEX_TOOLS,
             (false, "no-server" | "no-tools") => &[],
             (false, _) => &[TOOL],
         };
-        // Codex chooses the tools of its summary request itself.
-        let tools = (mode != "compact" || count == 1).then_some(tools);
         let post = request(&stream, codex, tools);
         assert_eq!(post["model"], model);
         no_key(&private, "SYNTHETIC_TOKEN");
