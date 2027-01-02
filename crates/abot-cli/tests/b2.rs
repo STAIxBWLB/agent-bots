@@ -189,7 +189,15 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     }
     fn codex_config(&self) -> Value {
         let config = self.root().join(BIN).join("config-copy");
-        toml::from_str(&fs::read_to_string(config).unwrap()).unwrap()
+        let mut config: Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+        // The relay gets a free port for each run. The gateway is on port 9876.
+        let url = &mut config["model_providers"]["abot"]["base_url"];
+        let port = url
+            .as_str()
+            .and_then(|url| url.strip_prefix("http://127.0.0.1:")?.strip_suffix("/v1"));
+        assert_ne!(port.unwrap().parse::<u16>().unwrap(), 9876);
+        *url = json!("relay");
+        config
     }
     fn mcp(&self, requests: Vec<Value>) -> Vec<Value> {
         let lines = requests
@@ -222,7 +230,7 @@ fn codex_config(home: &str, servers: Value) -> Value {
         "agents": {"enabled": false},
         "model_providers": {"abot": {
             "name": "abot",
-            "base_url": "http://127.0.0.1:9876/v1",
+            "base_url": "relay",
             "env_key": "ABOT_GATEWAY_KEY",
             "wire_api": "responses",
             "request_max_retries": 0,
@@ -953,20 +961,23 @@ fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
 }
 
 #[test]
-fn codex_success_requires_every_condition_and_counts_every_call() {
+fn codex_success_requires_every_condition_within_the_request_limit() {
     for (mode, reason) in [
         ("success", ""),
         ("no-call", ""),
         ("two-messages", ""),
         ("phased", ""),
-        ("continued", "turn_limit"),
+        ("continued", ""),
+        ("many-calls", ""),
         ("commentary", "agent_failed"),
         ("partial", "agent_failed"),
         ("no-newline", ""),
         ("exhaust", "turn_limit"),
-        ("started", "turn_limit"),
-        ("unknown", "turn_limit"),
-        ("late-limit", "turn_limit"),
+        ("limit-quiet", "turn_limit"),
+        ("limit-closed", "turn_limit"),
+        ("limit-success", "turn_limit"),
+        ("limit-failed", "turn_limit"),
+        ("unknown", "agent_failed"),
         ("exit", "agent_failed"),
         ("failed", "agent_failed"),
         ("failed-zero", "agent_failed"),
@@ -978,7 +989,6 @@ fn codex_success_requires_every_condition_and_counts_every_call() {
         ("comment", "agent_failed"),
         ("pending", "agent_failed"),
         ("overlap", "agent_failed"),
-        ("no-id", "agent_failed"),
         ("cut", "agent_failed"),
         ("key", "invalid_output"),
         ("key-file", "invalid_output"),

@@ -1,8 +1,9 @@
 //! Run one pinned host for the entire tool loop. The parent alone publishes output.
+use super::relay::Relay;
 use abot_core::{Agent, Error, MAX_INPUT, MAX_OUTPUT, Request, Result, status::TOOLS};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
@@ -13,7 +14,7 @@ use std::time::Instant;
 // Covers every event in the tool loop. `MAX_OUTPUT` limits the reply.
 const MAX_EVENTS: usize = 16 * MAX_INPUT;
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Host {
     Claude,
@@ -140,28 +141,61 @@ impl Profile {
             .env(key, value)
             .env("HOME", home)
             .env("TMPDIR", home.join("tmp"));
-        let configure = match self.host {
-            Host::Claude => claude::configure,
-            Host::Codex => codex::configure,
+        let relay = match self.host {
+            Host::Claude => {
+                claude::configure(&mut command, home, agent, &self.model, address, &token)?;
+                None
+            }
+            Host::Codex => {
+                // Codex has no request limit, and its events do not show every
+                // request. It reaches the gateway only through a counting relay.
+                let relay = Relay::start(address, &token, agent.max_turns)?;
+                codex::configure(
+                    &mut command,
+                    home,
+                    agent,
+                    &self.model,
+                    relay.address(),
+                    relay.token(),
+                )?;
+                Some(relay)
+            }
         };
-        configure(&mut command, home, agent, &self.model, address, &token)?;
         if matches!(self.host, Host::Codex) {
             codex::check_settings(&executable, home, deadline, request.lock)?;
         }
         let input = json!({"skill":skill,"task":request.task,"input":request.input}).to_string();
         let mut turn = codex::Turn::default();
-        let (code, bytes) = super::process::exchange(
-            &mut command,
-            input.as_bytes(),
-            false,
-            deadline,
-            MAX_EVENTS,
-            request.lock,
-            &mut |line| match self.host {
-                Host::Claude => Ok(()),
-                Host::Codex => turn.event(line, agent.max_turns),
-            },
-        )?;
+        let within_limit = || match &relay {
+            Some(relay) if relay.exceeded() => Err(Error::TurnLimit),
+            _ => Ok(()),
+        };
+        let mut exchange = || {
+            super::process::exchange(
+                &mut command,
+                input.as_bytes(),
+                false,
+                deadline,
+                MAX_EVENTS,
+                request.lock,
+                &mut |line| {
+                    within_limit()?;
+                    match (self.host, line) {
+                        (Host::Codex, Some(line)) => turn.event(line),
+                        _ => Ok(()),
+                    }
+                },
+            )
+        };
+        let ended = match &relay {
+            Some(relay) => relay.serve(exchange),
+            None => exchange(),
+        };
+        // The host can end in any way, even with success, right after the refusal.
+        if !matches!(ended, Err(Error::Timeout | Error::Interrupted)) {
+            within_limit()?;
+        }
+        let (code, bytes) = ended?;
         let text = match self.host {
             Host::Claude => claude::result(code, &bytes, agent.tools)?,
             Host::Codex => turn.result(code)?,
@@ -510,6 +544,9 @@ mod codex {
             MAX_INPUT,
             lock,
             &mut |line| {
+                let Some(line) = line else {
+                    return Ok(());
+                };
                 let message: Value =
                     serde_json::from_slice(line).map_err(|_| Error::AgentFailed)?;
                 let result = &message["result"];
@@ -541,15 +578,12 @@ mod codex {
     /// The state of the one turn, updated with each event while the host runs.
     #[derive(Default)]
     pub(super) struct Turn {
-        // Each of these means one more request.
-        items: HashSet<String>,
-        spoke: bool,
         reply: Option<String>,
         completed: bool,
     }
 
     impl Turn {
-        pub(super) fn event(&mut self, line: &[u8], max_turns: u32) -> Result<()> {
+        pub(super) fn event(&mut self, line: &[u8]) -> Result<()> {
             let event: Value = serde_json::from_slice(line).map_err(|_| Error::AgentFailed)?;
             // The completion must be the last event.
             if self.completed || event["type"] == "turn.failed" {
@@ -559,36 +593,17 @@ mod codex {
             let Some(item) = event.get("item") else {
                 return Ok(());
             };
-            // Codex has no request limit, so infer the requests from the items.
-            let counted = match item["type"].as_str() {
-                Some("agent_message") if event["type"] != "item.completed" => false,
-                Some("agent_message") => {
+            match item["type"].as_str() {
+                Some("agent_message") if event["type"] == "item.completed" => {
                     self.reply = item["text"]
                         .as_str()
                         .filter(|_| matches!(item["phase"].as_str(), None | Some("final_answer")))
                         .map(str::to_owned);
-                    // The gateway can continue a turn without a tool call.
-                    std::mem::replace(&mut self.spoke, true)
                 }
-                // ponytail: a continued response without a message is not seen
-                // here. Only the deadline bounds it. An exact count needs a relay
-                // between the host and the gateway.
-                Some("reasoning" | "error") => false,
-                // Every other item, known or not, is a tool call. Some calls
-                // report only a start and some only an end.
-                _ => {
-                    // Text before a tool call is a comment, not the reply.
-                    self.reply = None;
-                    self.spoke = false;
-                    true
-                }
-            };
-            if counted {
-                let id = item["id"].as_str().ok_or(Error::AgentFailed)?;
-                self.items.insert(id.to_owned());
-                if self.items.len() >= max_turns as usize {
-                    return Err(Error::TurnLimit);
-                }
+                Some("agent_message" | "reasoning" | "error") => {}
+                // Every other item, known or not, is a tool call. Text before
+                // it is a comment, not the reply.
+                _ => self.reply = None,
             }
             Ok(())
         }

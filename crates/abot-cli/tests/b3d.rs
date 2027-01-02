@@ -45,7 +45,7 @@ cooldown_sec = 0
 pause_after_failures = 2
 "#;
 
-fn request(stream: &TcpStream, codex: bool, tools: &[&str]) -> Value {
+fn request(stream: &TcpStream, codex: bool, tools: Option<&[&str]>) -> Value {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -60,6 +60,21 @@ fn request(stream: &TcpStream, codex: bool, tools: &[&str]) -> Value {
     } else {
         "POST /v1/messages"
     }));
+    // The relay drops everything that describes the host or its session.
+    let allowed = [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "host",
+    ];
+    for line in headers.trim_end().lines().skip(1).filter(|_| codex) {
+        let name = line.split(':').next().unwrap().to_ascii_lowercase();
+        assert!(allowed.contains(&name.as_str()), "{line}");
+    }
     assert!(
         headers
             .lines()
@@ -89,7 +104,9 @@ fn request(stream: &TcpStream, codex: bool, tools: &[&str]) -> Value {
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(names, tools);
+    if let Some(tools) = tools {
+        assert_eq!(names, tools);
+    }
     let prompt = &request[if codex { "input" } else { "messages" }];
     assert!(prompt.to_string().contains("INPUT_MARKER"));
     request
@@ -100,26 +117,42 @@ fn answer(mut stream: TcpStream, status: &str, content_type: &str, body: &str) {
 }
 
 fn respond_codex(stream: TcpStream, turn: usize, mode: &str) {
-    let item = if mode == "limit" {
-        json!({"type":"function_call","id":format!("fc_{turn}"),"call_id":format!("call_{turn}"),
-            "namespace":"mcp__abot","name":"abot_show","arguments":r#"{"id":"brief"}"#})
-    } else {
-        json!({"type":"message","id":format!("msg_{turn}"),"role":"assistant",
-            "phase": if mode == "commentary" { "commentary" } else { "final_answer" },
-            "content":[{"type":"output_text","text":"Synthetic answer"}]})
+    let calls = match (mode, turn) {
+        ("limit", _) | ("mix", 2) | ("compact", 1) => 1,
+        ("parallel", 1) => 3,
+        _ => 0,
     };
-    let last = mode != "continued" || turn == 3;
-    let id = format!("resp_{turn}");
-    let usage = json!({"input_tokens":8,"input_tokens_details":null,
-        "output_tokens":4,"output_tokens_details":null,"total_tokens":12});
-    stream_events(
-        stream,
-        &[
-            json!({"type":"response.created","response":{"id":id}}),
-            json!({"type":"response.output_item.done","output_index":0,"item":item}),
-            json!({"type":"response.completed","response":{"id":id,"usage":usage,"end_turn":last}}),
+    let call = |i| {
+        json!({"type":"function_call","id":format!("fc_{turn}_{i}"),"call_id":format!("call_{turn}_{i}"),
+            "namespace":"mcp__abot","name":"abot_show","arguments":r#"{"id":"brief"}"#})
+    };
+    let items = match calls {
+        0 if mode == "empty" => vec![],
+        0 => vec![
+            json!({"type":"message","id":format!("msg_{turn}"),"role":"assistant",
+            "phase": if mode == "commentary" { "commentary" } else { "final_answer" },
+            "content":[{"type":"output_text","text":"Synthetic answer"}]}),
         ],
+        n => (0..n).map(call).collect(),
+    };
+    let last = !matches!((mode, turn), ("continued" | "empty", _) | ("mix", 1));
+    // Codex summarizes a conversation of this size with a request of its own.
+    let total = if (mode, turn) == ("compact", 1) {
+        250_000
+    } else {
+        12
+    };
+    let id = format!("resp_{turn}");
+    let usage = json!({"input_tokens":total - 4,"input_tokens_details":null,
+        "output_tokens":4,"output_tokens_details":null,"total_tokens":total});
+    let mut events = vec![json!({"type":"response.created","response":{"id":id}})];
+    for (i, item) in items.iter().enumerate() {
+        events.push(json!({"type":"response.output_item.done","output_index":i,"item":item}));
+    }
+    events.push(
+        json!({"type":"response.completed","response":{"id":id,"usage":usage,"end_turn":last}}),
     );
+    stream_events(stream, &events);
 }
 
 fn stream_events(stream: TcpStream, events: &[Value]) {
@@ -171,7 +204,7 @@ fn present<T>(result: std::io::Result<T>) -> Option<T> {
     }
 }
 
-fn no_key(dir: &Path) {
+fn no_key(dir: &Path, key: &str) {
     for entry in present(fs::read_dir(dir)).into_iter().flatten() {
         let Some(entry) = present(entry) else {
             continue;
@@ -180,11 +213,11 @@ fn no_key(dir: &Path) {
             continue;
         };
         if kind.is_dir() {
-            no_key(&entry.path());
+            no_key(&entry.path(), key);
         } else if kind.is_file()
             && let Some(data) = present(fs::read(entry.path()))
         {
-            assert!(!String::from_utf8_lossy(&data).contains("SYNTHETIC_TOKEN"));
+            assert!(!String::from_utf8_lossy(&data).contains(key));
         }
     }
 }
@@ -225,7 +258,13 @@ fn pinned_codex_against_loopback() {
         ("success", "gpt-6.3-astra"),
         ("no-tools", "gpt-5.5"),
         ("limit", "gpt-5.5"),
+        // Three calls in one response, then an answer to the last request.
+        ("parallel", "synthetic"),
+        // Requests that the events of Codex do not show.
         ("continued", "synthetic"),
+        ("empty", "synthetic"),
+        ("mix", "synthetic"),
+        ("compact", "synthetic"),
         ("commentary", "synthetic"),
         ("unauthorized", "synthetic"),
         ("killed", "synthetic"),
@@ -335,20 +374,21 @@ fn conformance(host: &str, mode: &str, model: &str) {
             Err(e) => panic!("{e}"),
         };
         count += 1;
-        // Another request can start before the kill of a looping Codex lands.
-        if codex && mode == "limit" && count > 2 {
-            continue;
-        }
         let tools: &[&str] = match (codex, mode) {
             (true, "no-tools") => &[CODEX_ASK],
             (true, _) => &CODEX_TOOLS,
             (false, "no-server" | "no-tools") => &[],
             (false, _) => &[TOOL],
         };
+        // Codex chooses the tools of its summary request itself.
+        let tools = (mode != "compact" || count == 1).then_some(tools);
         let post = request(&stream, codex, tools);
         assert_eq!(post["model"], model);
-        no_key(&private);
-        if count == 2 && mode == "limit" {
+        no_key(&private, "SYNTHETIC_TOKEN");
+        if codex {
+            no_key(&private, &address);
+        }
+        if count == 2 && matches!(mode, "limit" | "parallel") {
             let (field, result) = if codex {
                 ("input", "function_call_output")
             } else {
@@ -393,11 +433,11 @@ fn conformance(host: &str, mode: &str, model: &str) {
         }
     }
     match (codex, mode) {
-        (true, "continued") => assert_eq!(count, 3, "{output:?}"),
-        (true, "limit") => assert!(count >= 2, "{output:?}"),
         // Codex stops before the request. Claude Code sends one without tools.
         (true, "no-server") => assert_eq!(count, 0, "{output:?}"),
-        (false, "limit") => assert_eq!(count, 2, "{output:?}"),
+        (_, "limit" | "parallel" | "continued" | "empty" | "mix" | "compact") => {
+            assert_eq!(count, 2, "{mode}: {output:?}")
+        }
         _ => assert_eq!(count, 1, "{mode}: {output:?}"),
     }
     let artifact = root.join("out/brief.md");
@@ -413,7 +453,7 @@ fn conformance(host: &str, mode: &str, model: &str) {
         assert!(!artifact.exists());
     } else {
         let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
-        if matches!(mode, "success" | "no-tools") {
+        if matches!(mode, "success" | "no-tools" | "parallel") {
             assert!(output.status.success(), "{receipt}");
             assert_eq!(
                 fs::read_to_string(artifact).unwrap().trim(),
@@ -423,7 +463,7 @@ fn conformance(host: &str, mode: &str, model: &str) {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(
                 receipt["reason"],
-                if matches!(mode, "limit" | "continued") {
+                if matches!(mode, "limit" | "continued" | "empty" | "mix" | "compact") {
                     "turn_limit"
                 } else {
                     "agent_failed"
@@ -440,5 +480,5 @@ fn conformance(host: &str, mode: &str, model: &str) {
         assert!(bin.join("started").exists());
     }
     fs::remove_file(root.join("synthetic-key-file")).unwrap();
-    no_key(temp.path());
+    no_key(temp.path(), "SYNTHETIC_TOKEN");
 }

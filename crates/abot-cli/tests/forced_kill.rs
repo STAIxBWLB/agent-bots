@@ -392,18 +392,21 @@ fn t1_immediate_retry_never_overlaps_the_old_host_group() {
 
 #[test]
 fn t1_normal_exits_reap_helpers_and_keep_private_data_local() {
-    for (mode, reason) in [
-        ("normal", ""),
-        ("fail", "agent_failed"),
-        ("timeout", "timeout"),
-        ("fork", "interrupted"),
-    ] {
+    for (host, (mode, reason)) in ["claude", "codex"].into_iter().flat_map(|host| {
+        [
+            ("normal", ""),
+            ("fail", "agent_failed"),
+            ("timeout", "timeout"),
+            ("fork", "interrupted"),
+        ]
+        .map(|case| (host, case))
+    }) {
         let spec = if mode == "timeout" {
             SPEC.replace("timeout_sec = 10", "timeout_sec = 2")
         } else {
             SPEC.to_owned()
         };
-        let f = Fixture::new(mode, &spec);
+        let f = Fixture::with_host(host, mode, &spec);
         let mut active = f.start();
         let home = f.home();
         f.private_status();
@@ -889,9 +892,9 @@ fn t19_ac2_cleanup_keeps_failure() {
 fn after_publication(failed: bool, enable: bool) {
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
     let f = if failed {
-        Fixture::new("fail", &spec)
+        Fixture::with_host("codex", "fail", &spec)
     } else {
-        Fixture::new("normal", SPEC)
+        Fixture::with_host("codex", "normal", SPEC)
     };
     if !failed {
         let mut state = f.state();

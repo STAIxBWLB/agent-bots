@@ -149,7 +149,8 @@ pub(super) fn capture(
     )
 }
 
-/// Like `capture`, but `watch` sees each line as soon as it is complete, and an
+/// Like `capture`, but `watch` sees each line as soon as it is complete. It is
+/// also called without a line at least every 40 ms until the process exits. An
 /// error from it stops the process group. `hold` keeps the input open for a
 /// server that would end with it.
 pub(super) fn exchange(
@@ -159,7 +160,7 @@ pub(super) fn exchange(
     deadline: Instant,
     limit: usize,
     lock: &File,
-    watch: &mut dyn FnMut(&[u8]) -> Result<()>,
+    watch: &mut dyn FnMut(Option<&[u8]>) -> Result<()>,
 ) -> Result<(i32, Vec<u8>)> {
     let remaining = || {
         check_interrupt()?;
@@ -200,6 +201,7 @@ pub(super) fn exchange(
         // Check the flag even if a signal arrived between the check and poll,
         // or was delivered on a different thread.
         let slice = remaining()?.min(Duration::from_millis(40));
+        watch(None)?;
         let timeout = Timespec::try_from(slice).map_err(|_| Error::Timeout)?;
         let mut fds = Vec::with_capacity(2);
         if let Some(pipe) = &output {
@@ -221,7 +223,7 @@ pub(super) fn exchange(
                 Ok(0) => {
                     output = None;
                     if line < bytes.len() {
-                        watch(&bytes[line..])?;
+                        watch(Some(&bytes[line..]))?;
                     }
                 }
                 Ok(n) => {
@@ -232,7 +234,7 @@ pub(super) fn exchange(
                     bytes.extend_from_slice(&chunk[..n.min(limit - start)]);
                     for end in start..bytes.len() {
                         if bytes[end] == b'\n' {
-                            watch(&bytes[line..end])?;
+                            watch(Some(&bytes[line..end]))?;
                             line = end + 1;
                         }
                     }
@@ -264,6 +266,7 @@ pub(super) fn exchange(
     let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
     loop {
         let left = remaining()?;
+        watch(None)?;
         match waitid(WaitId::Pid(pid), flags) {
             Ok(Some(status)) => {
                 let code = status.exit_status().ok_or(Error::AgentFailed)?;
@@ -311,7 +314,7 @@ mod tests {
                 8,
                 file.as_file(),
                 &mut |line| match line {
-                    b"stop" if error => Err(Error::TurnLimit),
+                    Some(b"stop") if error => Err(Error::TurnLimit),
                     _ => Ok(()),
                 },
             )

@@ -1,6 +1,7 @@
 //! Runners for loopback or private-network chat and headless agent hosts.
 mod headless;
 mod process;
+mod relay;
 use abot_core::{Error, MAX_INPUT, Request, Result, Runner};
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
