@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 bin=${0%/*}
+gateway=$(cat "$bin/gateway" 2>/dev/null || echo 127.0.0.1:9876)
 case "$1" in
   --version|app-server)
     # Without these, the real host uses the account's own home.
@@ -65,7 +66,7 @@ env | cut -d= -f1 | while read -r name; do
         *) exit 1 ;;
     esac
 done
-if grep -rq 'SYNTHETIC_TOKEN\|MARKER\|9876' "$HOME"; then exit 1; fi
+if grep -rq -e 'SYNTHETIC_TOKEN\|MARKER' -e "$gateway" "$HOME"; then exit 1; fi
 cat "$CODEX_HOME/config.toml" > "$bin/config-copy"
 cat "$CODEX_HOME/models.json" > "$bin/models-copy"
 prompt=$(cat)
@@ -81,12 +82,15 @@ if test -f "$bin/serve"; then
     exec 3> requests
     echo '{"jsonrpc":"2.0","id":1,"method":"ping"}' >&3
     until test -s replies; do sleep 0.01; done
+    if test -f "$bin/busy"; then
+        echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"abot_runs","arguments":{}}}' >&3
+    fi
     echo "$!" > "$bin/server"
 fi
 read -r mode < "$bin/mode"
-address=http://127.0.0.1:9876/v1
+address=http://$gateway/v1
 relay=$(sed -n 's/^base_url = "\(.*\)"$/\1/p' "$CODEX_HOME/config.toml")
-# No gateway listens in these tests. The relay counts the request all the same.
+# The gateway of the tests closes every connection. The relay counts them all the same.
 request() {
     printf '{}' | /usr/bin/curl -s -o /dev/null -H "Authorization: Bearer $ABOT_GATEWAY_KEY" \
         --data-binary @- "$relay/responses" || true

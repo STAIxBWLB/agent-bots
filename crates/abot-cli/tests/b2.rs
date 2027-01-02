@@ -47,6 +47,18 @@ const BIN: &str = "suite/abot/fixtures";
 
 struct Fixture(TempDir);
 
+/// A gateway owned by these tests. It closes every connection without an answer.
+fn gateway() -> String {
+    static GATEWAY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let start = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        address
+    };
+    GATEWAY.get_or_init(start).clone()
+}
+
 fn clean(bytes: &[u8]) {
     let data = String::from_utf8_lossy(bytes);
     assert!(
@@ -114,10 +126,14 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn profile(&self, host: &str, marker: &str, on_prem: bool, mode: &str) {
-        self.write(
-            "suite/abot/config.toml",
-            &fixtures::profile(self.root(), host, marker, on_prem),
-        );
+        let mut profile = fixtures::profile(self.root(), host, marker, on_prem);
+        if host == "codex" {
+            // The relay connects to the gateway even for the fake host.
+            let gateway = gateway();
+            profile = profile.replace("127.0.0.1:9876", &gateway);
+            self.write(&format!("{BIN}/gateway"), &gateway);
+        }
+        self.write("suite/abot/config.toml", &profile);
         self.write(&format!("{BIN}/mode"), &format!("{mode}\n"));
     }
     fn command(&self) -> Command {
@@ -190,12 +206,13 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     fn codex_config(&self) -> Value {
         let config = self.root().join(BIN).join("config-copy");
         let mut config: Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
-        // The relay gets a free port for each run. The gateway is on port 9876.
+        // The relay gets a free port for each run.
         let url = &mut config["model_providers"]["abot"]["base_url"];
-        let port = url
+        let address = url
             .as_str()
-            .and_then(|url| url.strip_prefix("http://127.0.0.1:")?.strip_suffix("/v1"));
-        assert_ne!(port.unwrap().parse::<u16>().unwrap(), 9876);
+            .and_then(|url| url.strip_prefix("http://")?.strip_suffix("/v1"))
+            .unwrap();
+        assert!(address.starts_with("127.0.0.1:") && address != gateway());
         *url = json!("relay");
         config
     }
@@ -1091,15 +1108,25 @@ fn alive(pid: &str) -> bool {
 
 #[test]
 fn codex_server_outside_the_host_group_ends_with_the_host() {
-    for (mode, signal, reason) in [
-        ("success", None, ""),
-        ("exhaust", None, "turn_limit"),
-        ("exit", None, "agent_failed"),
-        ("timeout", None, "timeout"),
-        ("timeout", Some(Signal::TERM), "interrupted"),
-        ("timeout", Some(Signal::KILL), ""),
+    for (mode, signal, reason, busy) in [
+        ("success", None, "", false),
+        ("exhaust", None, "turn_limit", false),
+        ("exit", None, "agent_failed", false),
+        ("timeout", None, "timeout", false),
+        ("timeout", Some(Signal::TERM), "interrupted", false),
+        ("timeout", Some(Signal::TERM), "interrupted", true),
+        ("timeout", Some(Signal::KILL), "", false),
     ] {
         let f = Fixture::new();
+        if busy {
+            // The server reads all of these before it looks at its input again.
+            let run = json!({"bot":"brief","at":1,"elapsed_ms":1,"status":"success"}).to_string();
+            fs::create_dir_all(f.root().join(".abot/state/runs")).unwrap();
+            for n in 0..5000 {
+                f.write(&format!(".abot/state/runs/brief-1-{n}.json"), &run);
+            }
+            f.write(&format!("{BIN}/busy"), "");
+        }
         let timeout = if signal.is_some() { 15 } else { 3 };
         f.write(
             ".abot/bots/brief.toml",
@@ -1123,13 +1150,25 @@ fn codex_server_outside_the_host_group_ends_with_the_host() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let server = fs::read_to_string(bin.join("server")).unwrap();
+        let launches = fs::read_to_string(bin.join("launches")).unwrap();
+        let signalled = Instant::now();
         if let Some(signal) = signal {
             assert!(alive(&server));
+            if busy {
+                // Only the ping has an answer, so the server is still reading.
+                let home = Path::new(launches.split('|').nth(1).unwrap());
+                let replies = fs::read_to_string(home.join("replies")).unwrap();
+                assert_eq!(replies.lines().count(), 1);
+            }
             kill_process(Pid::from_child(&child), signal).unwrap();
         }
         let out = child.wait_with_output().unwrap();
-        let ended = Instant::now();
-        let launches = fs::read_to_string(bin.join("launches")).unwrap();
+        // The host dies after the signal and before its parent exits.
+        let ended = if signal.is_some() {
+            signalled
+        } else {
+            Instant::now()
+        };
         let mut host = launches.split('|');
         let pid = host.next().unwrap();
         while alive(&server) || alive(pid) {

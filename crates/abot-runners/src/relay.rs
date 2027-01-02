@@ -1,7 +1,7 @@
 //! Count the model requests of a host that has no limit of its own.
 //! The host gets a loopback address and a token for one run. Only this relay
 //! knows the gateway and its key.
-use abot_core::Result;
+use abot_core::{Error as Refusal, Result};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -36,13 +36,22 @@ impl Drop for Stop<'_> {
 
 impl<'a> Relay<'a> {
     pub(super) fn start(gateway: SocketAddr, key: &'a str, limit: u32) -> Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        listener.set_nonblocking(true)?;
-        // Any local process can connect, so the token must not be guessable.
-        let mut random = [0; 32];
-        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        Self::listen((Ipv4Addr::LOCALHOST, 0).into(), gateway, key, limit)
+    }
+
+    fn listen(address: SocketAddr, gateway: SocketAddr, key: &'a str, limit: u32) -> Result<Self> {
+        let open = || -> std::io::Result<_> {
+            let listener = TcpListener::bind(address)?;
+            listener.set_nonblocking(true)?;
+            // Any local process can connect, so the token must not be guessable.
+            let mut random = [0; 32];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            Ok((listener.local_addr()?, listener, random))
+        };
+        // The default conversion would blame the state directory.
+        let (address, listener, random) = open().map_err(|_| Refusal::RelayUnavailable)?;
         Ok(Self {
-            address: listener.local_addr()?,
+            address,
             listener,
             token: random.iter().map(|byte| format!("{byte:02x}")).collect(),
             gateway,
@@ -69,7 +78,9 @@ impl<'a> Relay<'a> {
     pub(super) fn serve<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
         scope(|scope| {
             let _stop = Stop(&self.stop);
-            Builder::new().spawn_scoped(scope, || self.accept(scope))?;
+            Builder::new()
+                .spawn_scoped(scope, || self.accept(scope))
+                .map_err(|_| Refusal::RelayUnavailable)?;
             run()
         })
     }
@@ -88,7 +99,7 @@ impl<'a> Relay<'a> {
 
     fn handle(&self, client: &mut TcpStream) -> std::io::Result<()> {
         prepare(client)?;
-        let (head, mut body) = self.head(client)?;
+        let (head, mut body) = self.head(client, Vec::new())?;
         let request = match self.check(&head) {
             Ok(request) => request,
             Err(status) => return self.refuse(client, status),
@@ -177,14 +188,14 @@ impl<'a> Relay<'a> {
         );
         self.write(&mut gateway, head.as_bytes())?;
         self.write(&mut gateway, body)?;
-        let (head, rest) = self.head(&mut gateway)?;
+        let (mut head, mut rest) = self.head(&mut gateway, Vec::new())?;
+        // Interim responses can come before the final one. 101 is not one of them.
+        while matches!(status(&head), Some(100 | 102..=199)) {
+            (head, rest) = self.head(&mut gateway, rest)?;
+        }
         let (line, headers) = parse(&head).ok_or(ErrorKind::InvalidData)?;
-        let status = line
-            .strip_prefix("HTTP/1.1 ")
-            .or_else(|| line.strip_prefix("HTTP/1.0 "))
-            .and_then(|line| line.get(..3)?.parse::<u16>().ok());
         // The host could follow a redirect to an address nobody checked.
-        if !status.is_some_and(|code| matches!(code, 200..=299 | 400..=599)) {
+        if !status(line).is_some_and(|code| matches!(code, 200..=299 | 400..=599)) {
             return Err(ErrorKind::InvalidData.into());
         }
         let mut head = format!("{line}\r\n");
@@ -200,17 +211,16 @@ impl<'a> Relay<'a> {
         Ok((gateway, head, rest))
     }
 
-    /// Read up to the end of the headers. Return what follows them too.
-    fn head(&self, stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
-        let mut bytes = Vec::new();
+    /// Read up to the end of the headers, starting with `bytes`. Return what
+    /// follows them too.
+    fn head(
+        &self,
+        stream: &mut TcpStream,
+        mut bytes: Vec<u8>,
+    ) -> std::io::Result<(String, Vec<u8>)> {
         let mut chunk = [0; 8192];
+        let mut from = 0;
         loop {
-            let n = self.read(stream, &mut chunk)?;
-            if n == 0 {
-                return Err(ErrorKind::UnexpectedEof.into());
-            }
-            let from = bytes.len().saturating_sub(3);
-            bytes.extend_from_slice(&chunk[..n]);
             if let Some(end) = bytes[from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let rest = bytes.split_off(from + end + 4);
                 bytes.truncate(from + end);
@@ -219,6 +229,11 @@ impl<'a> Relay<'a> {
             }
             if bytes.len() > MAX_HEAD {
                 return Err(ErrorKind::InvalidData.into());
+            }
+            from = bytes.len().saturating_sub(3);
+            match self.read(stream, &mut chunk)? {
+                0 => return Err(ErrorKind::UnexpectedEof.into()),
+                n => bytes.extend_from_slice(&chunk[..n]),
             }
         }
     }
@@ -270,6 +285,14 @@ fn prepare(stream: &TcpStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TICK))?;
     stream.set_write_timeout(Some(TICK))
+}
+
+fn status(head: &str) -> Option<u16> {
+    head.strip_prefix("HTTP/1.1 ")
+        .or_else(|| head.strip_prefix("HTTP/1.0 "))?
+        .get(..3)?
+        .parse()
+        .ok()
 }
 
 /// Split a head into its first line and headers. Refuse anything that another
@@ -422,6 +445,56 @@ mod tests {
             })
             .unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn skips_interim_replies_in_one_or_several_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            for pause in [0, 30] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut chunk = [0; 4096];
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"END") {
+                    let n = stream.read(&mut chunk).unwrap();
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                let interim =
+                    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n";
+                let reply = format!("{interim}{OK}");
+                if pause == 0 {
+                    stream.write_all(reply.as_bytes()).unwrap();
+                    continue;
+                }
+                for part in reply.as_bytes().chunks(40) {
+                    stream.write_all(part).unwrap();
+                    sleep(Duration::from_millis(pause));
+                }
+            }
+        });
+        let relay = Relay::start(address, "REAL_KEY", 2).unwrap();
+        relay
+            .serve(|| {
+                for _ in 0..2 {
+                    assert_eq!(
+                        post(&relay, HEAD, "bodyEND"),
+                        "HTTP/1.1 200 OK\r\nX-Test: kept\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_denied_port_is_not_a_state_error() {
+        let gateway = "127.0.0.1:1".parse().unwrap();
+        // No machine has this documentation address, so the bind fails.
+        let address = "203.0.113.1:0".parse().unwrap();
+        let refused = Relay::listen(address, gateway, "REAL_KEY", 1).err();
+        assert!(matches!(refused, Some(Refusal::RelayUnavailable)));
     }
 
     #[test]

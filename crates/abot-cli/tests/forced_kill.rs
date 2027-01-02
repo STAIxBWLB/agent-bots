@@ -484,7 +484,7 @@ fn t2_cleanup_precedes_loading_and_confirming_the_declaration() {
 
 #[test]
 fn t2_reject_foreign_or_unremovable_private_directories() {
-    let f = Fixture::new("ignore", SPEC);
+    let f = Fixture::with_host("codex", "ignore", SPEC);
     let root = f.root();
     f.start().force();
     let home = f.home();
@@ -647,7 +647,7 @@ fn t2_killed_chat_resolver_counts_once_toward_quota() {
 
 #[test]
 fn t3_remove_only_the_interrupted_bots_staging_files() {
-    let f = Fixture::new("closed", SPEC);
+    let f = Fixture::with_host("codex", "closed", SPEC);
     f.start().force();
     let names = [
         "out/.brief.md.tmp",
@@ -699,7 +699,7 @@ fn t2_recover_after_workspace_move_and_temp_root_change() {
 #[test]
 fn t2_pending_path_violation_pauses_until_reconfirmed() {
     for name in ["out", DECL] {
-        let f = Fixture::new("ignore", SPEC);
+        let f = Fixture::with_host("codex", "ignore", SPEC);
         f.start().force();
         let original = f.state();
         let target = f.root().join(name);
@@ -957,7 +957,7 @@ fn t19_ac3_enable_settles_before_reset() {
 
 #[test]
 fn t19_upgrade_does_not_guess_from_bot_and_second() {
-    let f = Fixture::new("normal", SPEC);
+    let f = Fixture::with_host("codex", "normal", SPEC);
     let reserved = publish(&f, false, 0);
     let dir = f.root().join(".abot/state/runs");
     let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();

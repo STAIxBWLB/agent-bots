@@ -40,6 +40,7 @@ pub enum Error {
     AttributionRequired,
     AgentFailed,
     TurnLimit,
+    RelayUnavailable,
     InvalidOutput,
     OutputTooLarge,
 }
