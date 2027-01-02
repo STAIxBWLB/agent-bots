@@ -52,6 +52,7 @@ fn clean(bytes: &[u8]) {
         !data.contains("SYNTHETIC_TOKEN")
             && !data.contains("synthetic-key-file")
             && !data.contains("127.0.0.1")
+            && !data.contains("::ffff:7f00:1")
     );
     assert!(!data.contains("MARKER") && !data.contains("fixture-b2") && !data.contains("스레드"));
 }
@@ -772,7 +773,7 @@ fn claude_events_require_a_connected_server_and_the_declared_tools() {
     for (mode, declared, reason) in [
         ("success", true, ""),
         ("success", false, ""),
-        ("stream-long", true, ""),
+        ("stream-max", true, ""),
         ("mcp-failed", true, "agent_failed"),
         ("mcp-pending", true, "agent_failed"),
         ("mcp-status", true, "agent_failed"),
@@ -831,6 +832,12 @@ fn claude_events_require_a_connected_server_and_the_declared_tools() {
         }
         let launches = fs::read_to_string(f.root().join(BIN).join("launches")).unwrap();
         assert_eq!(launches.lines().count(), 2, "{mode}");
+        if let Some(size) = mode.strip_prefix("stream-") {
+            let bytes = fs::read_to_string(f.root().join(BIN).join("bytes")).unwrap();
+            let limit = 16 * 1024 * 1024;
+            let expected = if size == "max" { limit } else { limit + 1 };
+            assert_eq!(bytes.trim().parse(), Ok(expected), "{mode}");
+        }
     }
 }
 
@@ -848,6 +855,9 @@ fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
         ("key-file", "invalid_output"),
         ("address", "invalid_output"),
         ("bare-ip", "invalid_output"),
+        ("mapped-ip", "invalid_output"),
+        // The size limit applies before the address check.
+        ("long-address", "output_too_large"),
     ] {
         let f = Fixture::new();
         f.profile("claude", HOSTS[0].1, true, mode);
@@ -965,6 +975,6 @@ fn gateway_prefix_in_other_addresses_is_not_a_secret() {
     assert_eq!(f.run(0)["status"], "success");
     assert_eq!(
         fs::read_to_string(f.root().join("out/brief.md")).unwrap(),
-        "127.0.0.10 and 127.0.0.123:9876"
+        "127.0.0.10, 127.0.0.123:9876 and ::ffff:7f00:10:9876"
     );
 }
