@@ -104,12 +104,19 @@ impl Profile {
         let skill = super::resolve(request.skill, deadline, Some((key, value)), request.lock)?;
         let executable = self.binary()?;
         let home = request.private_dir;
-        let mut probe = Command::new(&executable);
-        probe.env_clear().current_dir(home).arg("--version");
+        fs::create_dir(home.join("config"))?;
+        fs::create_dir(home.join("tmp"))?;
+        let mut probe = match self.host {
+            Host::Claude => {
+                let mut probe = Command::new(&executable);
+                probe.env_clear().current_dir(home);
+                probe
+            }
+            Host::Codex => codex::command(&executable, home),
+        };
+        probe.arg("--version");
         let (code, version) =
-            super::process::capture(&mut probe, &[], deadline, 4096, request.lock, &mut |_| {
-                Ok(())
-            })?;
+            super::process::capture(&mut probe, &[], deadline, 4096, request.lock)?;
         if code != 0 {
             return Err(Error::AgentFailed);
         }
@@ -133,20 +140,20 @@ impl Profile {
             .env(key, value)
             .env("HOME", home)
             .env("TMPDIR", home.join("tmp"));
-        fs::create_dir(home.join("tmp"))?;
         let configure = match self.host {
             Host::Claude => claude::configure,
             Host::Codex => codex::configure,
         };
         configure(&mut command, home, agent, &self.model, address, &token)?;
         if matches!(self.host, Host::Codex) {
-            codex::check_servers(&executable, home, agent, deadline, request.lock)?;
+            codex::check_settings(&executable, home, deadline, request.lock)?;
         }
         let input = json!({"skill":skill,"task":request.task,"input":request.input}).to_string();
         let mut turn = codex::Turn::default();
-        let (code, bytes) = super::process::capture(
+        let (code, bytes) = super::process::exchange(
             &mut command,
             input.as_bytes(),
+            false,
             deadline,
             MAX_EVENTS,
             request.lock,
@@ -257,7 +264,6 @@ mod claude {
         token: &str,
     ) -> Result<()> {
         let config = home.join("config");
-        fs::create_dir(&config)?;
         let servers = if agent.tools.is_empty() {
             json!({})
         } else {
@@ -383,7 +389,6 @@ mod codex {
     ) -> Result<()> {
         // Codex warns if this is inside TMPDIR.
         let config = home.join("config");
-        fs::create_dir(&config)?;
         // The built-in catalog changes the tools by model name, and some models
         // get a file tool. Replacing it gives every model the same tools. The
         // catalog cannot be empty, so its only entry is a name nobody requests.
@@ -465,42 +470,72 @@ mod codex {
         Ok(())
     }
 
-    /// Codex merges system settings into the private ones, so another MCP server
-    /// can be present. Check the result before any prompt is sent.
-    pub(super) fn check_servers(
-        executable: &Path,
-        home: &Path,
-        agent: &Agent<'_>,
-        deadline: Instant,
-        lock: &fs::File,
-    ) -> Result<()> {
-        let mut list = Command::new(executable);
-        list.env_clear()
+    /// Codex without the key. It uses the account's own home if none is set,
+    /// even to print its version.
+    pub(super) fn command(executable: &Path, home: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
             .current_dir(home)
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", home)
             .env("TMPDIR", home.join("tmp"))
-            .env("CODEX_HOME", home.join("config"))
-            .args(["mcp", "list", "--json"]);
-        let (code, bytes) =
-            super::super::process::capture(&mut list, &[], deadline, MAX_INPUT, lock, &mut |_| {
-                Ok(())
-            })?;
-        let servers: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| Error::AgentFailed)?;
-        let enabled = servers
-            .iter()
-            .filter(|server| server["enabled"] != false)
-            .map(|server| server["name"].as_str())
-            .collect::<Vec<_>>();
-        let expected: &[_] = if agent.tools.is_empty() {
-            &[]
-        } else {
-            &[Some("abot")]
-        };
-        if code != 0 || enabled != expected {
-            return Err(Error::AgentFailed);
+            .env("CODEX_HOME", home.join("config"));
+        command
+    }
+
+    /// Codex merges system and managed settings with the private ones. They can
+    /// add MCP servers or replace the gateway, so refuse any before the prompt.
+    pub(super) fn check_settings(
+        executable: &Path,
+        home: &Path,
+        deadline: Instant,
+        lock: &fs::File,
+    ) -> Result<()> {
+        let input = [
+            json!({"id":1,"method":"initialize",
+                "params":{"clientInfo":{"name":"abot","version":env!("CARGO_PKG_VERSION")}}}),
+            json!({"method":"initialized"}),
+            json!({"id":2,"method":"configRequirements/read"}),
+            json!({"id":3,"method":"config/read","params":{"includeLayers":true}}),
+        ]
+        .map(|message| format!("{message}\n"))
+        .concat();
+        let (mut unmanaged, mut private) = (None, None);
+        let ended = super::super::process::exchange(
+            command(executable, home).args(["app-server", "--strict-config"]),
+            input.as_bytes(),
+            true,
+            deadline,
+            MAX_INPUT,
+            lock,
+            &mut |line| {
+                let message: Value =
+                    serde_json::from_slice(line).map_err(|_| Error::AgentFailed)?;
+                let result = &message["result"];
+                if message["id"] == 2 {
+                    unmanaged = Some(result.get("requirements") == Some(&Value::Null));
+                } else if message["id"] == 3 {
+                    private = Some(result["layers"].as_array().is_some_and(|layers| {
+                        let user = |layer: &&Value| layer["name"]["type"] == "user";
+                        layers.iter().filter(user).count() == 1
+                            && layers
+                                .iter()
+                                .all(|layer| user(&layer) || layer["config"] == json!({}))
+                    }));
+                }
+                // The server never ends by itself. Stop it once both are known.
+                match (unmanaged, private) {
+                    (Some(_), Some(_)) => Err(Error::AgentFailed),
+                    _ => Ok(()),
+                }
+            },
+        );
+        match (unmanaged, private, ended) {
+            (Some(true), Some(true), _) => Ok(()),
+            (None, _, Err(e)) | (_, None, Err(e)) => Err(e),
+            _ => Err(Error::AgentFailed),
         }
-        Ok(())
     }
 
     /// The state of the one turn, updated with each event while the host runs.

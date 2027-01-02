@@ -34,7 +34,7 @@ fn next_step(error: Error) -> &'static str {
             "Check the native attribution marker for the selected agent host."
         }
         Error::AgentFailed => {
-            "Check the host executable, gateway, credentials and tool permissions. If the bot declares tools, check that abot mcp starts in the workspace. For Codex, remove MCP servers from system settings such as /etc/codex/config.toml."
+            "Check the host executable, gateway, credentials and tool permissions. If the bot declares tools, check that abot mcp starts in the workspace. Codex is also refused while system or managed settings exist, such as /etc/codex/config.toml."
         }
         Error::TurnLimit => "Check the model request count against max_turns.",
         Error::InvalidProfile => {

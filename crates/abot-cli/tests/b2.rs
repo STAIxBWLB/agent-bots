@@ -959,7 +959,6 @@ fn codex_success_requires_every_condition_and_counts_every_call() {
         ("no-call", ""),
         ("two-messages", ""),
         ("phased", ""),
-        ("server-disabled", ""),
         ("continued", "turn_limit"),
         ("commentary", "agent_failed"),
         ("partial", "agent_failed"),
@@ -1044,30 +1043,29 @@ fn codex_settings_hold_without_tools_and_with_a_hostile_model_name() {
 }
 
 #[test]
-fn codex_starts_only_with_the_declared_servers() {
-    for (mode, declared) in [
-        ("server-extra", true),
-        ("server-extra", false),
-        ("server-none", true),
-        ("server-invalid", true),
-        ("server-exit", true),
+fn codex_refuses_system_and_managed_settings_before_the_prompt() {
+    for (mode, reason) in [
+        ("managed-requirements", "agent_failed"),
+        ("managed-system", "agent_failed"),
+        ("managed-device", "agent_failed"),
+        ("managed-two-users", "agent_failed"),
+        ("managed-exit", "agent_failed"),
+        ("managed-invalid", "agent_failed"),
+        ("managed-error", "agent_failed"),
+        ("managed-hang", "timeout"),
     ] {
         let f = Fixture::new();
-        if !declared {
-            f.write(
-                ".abot/bots/brief.toml",
-                &SPEC.replace("[\"abot_show\"]", "[]"),
-            );
-        }
         f.profile("codex", HOSTS[1].1, true, mode);
         f.enable();
         let out = f.run_output();
-        assert_hint(
-            &serde_json::from_slice(&out.stderr).unwrap(),
-            &["MCP servers", "/etc/codex/config.toml"],
-        );
+        if reason == "agent_failed" {
+            assert_hint(
+                &serde_json::from_slice(&out.stderr).unwrap(),
+                &["managed settings", "/etc/codex/config.toml"],
+            );
+        }
         let receipt: Value = serde_json::from_slice(&checked(out, 1)).unwrap();
-        assert_eq!(receipt["reason"], "agent_failed", "{mode} {declared}");
+        assert_eq!(receipt["reason"], reason, "{mode}");
         assert!(!f.root().join(BIN).join("launches").exists());
     }
 }

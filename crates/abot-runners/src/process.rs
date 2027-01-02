@@ -131,11 +131,31 @@ impl Drop for Group {
     }
 }
 
-/// Collect the output. `watch` sees each line as soon as it is complete, and
-/// an error from it stops the process group.
 pub(super) fn capture(
     command: &mut Command,
+    input: &[u8],
+    deadline: Instant,
+    limit: usize,
+    lock: &File,
+) -> Result<(i32, Vec<u8>)> {
+    exchange(
+        command,
+        input,
+        false,
+        deadline,
+        limit,
+        lock,
+        &mut |_| Ok(()),
+    )
+}
+
+/// Like `capture`, but `watch` sees each line as soon as it is complete, and an
+/// error from it stops the process group. `hold` keeps the input open for a
+/// server that would end with it.
+pub(super) fn exchange(
+    command: &mut Command,
     mut input: &[u8],
+    hold: bool,
     deadline: Instant,
     limit: usize,
     lock: &File,
@@ -167,6 +187,7 @@ pub(super) fn capture(
     let pid = Pid::from_child(child);
     let mut output = child.stdout.take();
     let mut writer = child.stdin.take();
+    let mut _held = None;
     if let Some(pipe) = &writer {
         // Readiness only guarantees room for a small write, not the whole prompt.
         let flags = fcntl_getfl(pipe).map_err(|_| Error::AgentFailed)?;
@@ -203,15 +224,20 @@ pub(super) fn capture(
                         watch(&bytes[line..])?;
                     }
                 }
-                Ok(n) if bytes.len() + n > limit => return Err(Error::OutputTooLarge),
                 Ok(n) => {
                     let start = bytes.len();
-                    bytes.extend_from_slice(&chunk[..n]);
+                    // Watch every line within the limit first, so that the error
+                    // does not depend on how the output was split into reads.
+                    let over = n > limit - start;
+                    bytes.extend_from_slice(&chunk[..n.min(limit - start)]);
                     for end in start..bytes.len() {
                         if bytes[end] == b'\n' {
                             watch(&bytes[line..end])?;
                             line = end + 1;
                         }
+                    }
+                    if over {
+                        return Err(Error::OutputTooLarge);
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => (),
@@ -228,7 +254,8 @@ pub(super) fn capture(
                 Err(_) => return Err(Error::AgentFailed),
             }
             if input.is_empty() {
-                writer = None; // EOF lets the host finish reading.
+                // EOF lets the host finish reading.
+                _held = writer.take().filter(|_| hold);
             }
         }
     }
@@ -270,5 +297,26 @@ mod tests {
         ));
         drop(group);
         file.as_file().try_lock().unwrap();
+    }
+
+    #[test]
+    fn a_line_within_the_limit_is_watched_before_the_size_is_refused() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let run = |error: bool| {
+            exchange(
+                Command::new("/usr/bin/printf").arg("stop\\nlonger than the limit"),
+                &[],
+                false,
+                Instant::now() + Duration::from_secs(5),
+                8,
+                file.as_file(),
+                &mut |line| match line {
+                    b"stop" if error => Err(Error::TurnLimit),
+                    _ => Ok(()),
+                },
+            )
+        };
+        assert!(matches!(run(true), Err(Error::TurnLimit)));
+        assert!(matches!(run(false), Err(Error::OutputTooLarge)));
     }
 }

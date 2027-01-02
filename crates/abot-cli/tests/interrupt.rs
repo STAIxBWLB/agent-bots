@@ -107,19 +107,24 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     command
 }
 
-fn agent(root: &Path, resolver: bool) -> Command {
+fn agent(root: &Path, host: &str, resolver: bool) -> Command {
     let bin = root.join("suite/abot/fixtures");
-    let profile = fixtures::profile(root, "claude", "CLAUDECODE = '1'", true);
+    let (marker, script) = if host == "codex" {
+        ("CODEX_THREAD_ID = 'fixture'", fixtures::codex_script(HOST))
+    } else {
+        ("CLAUDECODE = '1'", HOST.to_owned())
+    };
+    let profile = fixtures::profile(root, host, marker, true);
     let command = setup(root, SPEC, &profile, resolver);
-    executable(&bin.join("fake-claude"), HOST);
+    executable(&bin.join(format!("fake-{host}")), &script);
     command
 }
 
-fn run_case(signal: Signal, group: bool, closed: bool, resolver: bool) {
+fn run_case(host: &str, signal: Signal, group: bool, closed: bool, resolver: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let bin = root.join("suite/abot/fixtures");
-    let mut command = agent(&root, resolver);
+    let mut command = agent(&root, host, resolver);
     if closed {
         fs::write(bin.join("closed"), "").unwrap();
     }
@@ -206,7 +211,9 @@ fn interrupt_cleans_hosts_and_private_input_before_retry() {
         (Signal::TERM, false, true),
         (Signal::HUP, false, false),
     ] {
-        run_case(signal, group, closed, false);
+        for host in ["claude", "codex"] {
+            run_case(host, signal, group, closed, false);
+        }
     }
 }
 
@@ -215,7 +222,7 @@ fn interrupt_with_closed_stdout_preserves_failure_and_guidance() {
     for close_stderr in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let (mut child, host) = start_ready(&root, &mut agent(&root, false));
+        let (mut child, host) = start_ready(&root, &mut agent(&root, "claude", false));
         drop(child.stdout.take().unwrap());
         if close_stderr {
             drop(child.stderr.take().unwrap());
@@ -236,7 +243,7 @@ fn interrupt_with_closed_stdout_preserves_failure_and_guidance() {
 
 #[test]
 fn interrupt_reaps_resolver_before_any_host_starts() {
-    run_case(Signal::TERM, false, false, true);
+    run_case("codex", Signal::TERM, false, false, true);
 }
 
 fn chat(root: &Path, resolver: bool) -> (Command, TcpListener) {
@@ -352,7 +359,7 @@ fn interrupt_stalled_chat_terminates_by_signal_and_releases_lock() {
 fn interrupt_while_writing_a_full_input_pipe() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let mut command = agent(&root, false);
+    let mut command = agent(&root, "claude", false);
     fs::write(root.join("item"), "x".repeat(900_000)).unwrap();
     let bin = root.join("suite/abot/fixtures");
     fs::write(bin.join("blocked"), "").unwrap();

@@ -107,6 +107,10 @@ struct Fixture(TempDir, TempDir);
 
 impl Fixture {
     fn new(mode: &str, spec: &str) -> Self {
+        Self::with_host("claude", mode, spec)
+    }
+
+    fn with_host(host: &str, mode: &str, spec: &str) -> Self {
         let f = Self(tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let root = f.root();
         let bin = root.join(BIN);
@@ -115,11 +119,16 @@ impl Fixture {
         fs::write(root.join(DECL), spec).unwrap();
         fs::write(root.join("item"), "INPUT_MARKER").unwrap();
         fs::write(root.join("SKILL.md"), "SKILL_MARKER").unwrap();
-        let profile = fixtures::profile(root, "claude", "CLAUDECODE = '1'", true);
+        let (marker, script) = if host == "codex" {
+            ("CODEX_THREAD_ID = 'fixture'", fixtures::codex_script(HOST))
+        } else {
+            ("CLAUDECODE = '1'", HOST.to_owned())
+        };
+        let profile = fixtures::profile(root, host, marker, true);
         fs::write(root.join("suite/abot/config.toml"), profile).unwrap();
-        for name in ["askill", "fake-claude"] {
+        for name in ["askill", &format!("fake-{host}")] {
             let file = bin.join(name);
-            fs::write(&file, HOST).unwrap();
+            fs::write(&file, &script).unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         }
         f.mode(mode);
@@ -320,8 +329,11 @@ impl Drop for Running {
 
 #[test]
 fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
-    for mode in ["ignore", "closed", "fork", "resolver"] {
-        let f = Fixture::new(mode, SPEC);
+    for (host, mode) in ["claude", "codex"]
+        .into_iter()
+        .flat_map(|host| ["ignore", "closed", "fork", "resolver"].map(|mode| (host, mode)))
+    {
+        let f = Fixture::with_host(host, mode, SPEC);
         let mut active = f.start();
         let home = f.home();
         assert_eq!(
@@ -331,7 +343,12 @@ fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
         active.force();
         assert!(home.is_dir());
         if mode != "resolver" {
-            assert!(home.join("host.json").is_file() && !home.join("input.json").exists());
+            let config = if host == "codex" {
+                "config/config.toml"
+            } else {
+                "host.json"
+            };
+            assert!(home.join(config).is_file() && !home.join("input.json").exists());
         }
         assert!(f.receipts().is_empty());
         f.mode("retry");
@@ -536,7 +553,7 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
 #[test]
 fn t2_one_interruption_survives_repeated_recovery_and_replays_input() {
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
-    let f = Fixture::new("retry", &spec);
+    let f = Fixture::with_host("codex", "retry", &spec);
     assert_eq!(f.run(0)["status"], "success");
     let checkpoint = f.state()["checkpoint"].clone();
     fs::write(f.root().join("item"), "new input").unwrap();

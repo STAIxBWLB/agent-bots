@@ -148,18 +148,11 @@ fn resolve(
             }
         }
     }
-    let (code, stdout) = process::capture(
-        &mut command,
-        &[],
-        deadline,
-        64 * 1024,
-        lock,
-        &mut |_| Ok(()),
-    )
-    .map_err(|e| match e {
-        Error::Timeout | Error::Interrupted => e,
-        _ => Error::SkillUnavailable,
-    })?;
+    let (code, stdout) =
+        process::capture(&mut command, &[], deadline, 64 * 1024, lock).map_err(|e| match e {
+            Error::Timeout | Error::Interrupted => e,
+            _ => Error::SkillUnavailable,
+        })?;
     if code != 0 {
         return Err(Error::SkillUnavailable);
     }

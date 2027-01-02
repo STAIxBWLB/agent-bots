@@ -1,31 +1,50 @@
 #!/bin/sh
 set -eu
 bin=${0%/*}
+case "$1" in
+  --version|app-server)
+    # Without these, the real host uses the account's own home.
+    test "$HOME" -ef "$PWD"
+    test "$TMPDIR" = "$HOME/tmp"
+    test "$CODEX_HOME" = "$HOME/config"
+    test -d "$TMPDIR" && test -d "$CODEX_HOME"
+    test -z "${ABOT_GATEWAY_KEY-}${CODEX_THREAD_ID-}${TEST_SECRET-}" ;;
+esac
 if test "$1" = --version; then
     test "$#" = 1
-    test -z "${ABOT_GATEWAY_KEY-}${CODEX_HOME-}${TEST_SECRET-}${CODEX_THREAD_ID-}${HOME-}"
     : > "$bin/probed"
     echo 'codex-cli 0.180.0'
     exit
 fi
-if test "$1" = mcp; then
-    test "$*" = "mcp list --json"
-    test -z "${ABOT_GATEWAY_KEY-}${CODEX_THREAD_ID-}${TEST_SECRET-}"
-    test "$HOME" -ef "$PWD"
-    test "$CODEX_HOME" = "$HOME/config"
+if test "$1" = app-server; then
+    test "$*" = "app-server --strict-config"
     read -r mode < "$bin/mode"
-    list=
-    if grep -q '^\[mcp_servers.abot\]$' "$CODEX_HOME/config.toml"; then
-        list='{"name":"abot","enabled":true}'
-    fi
+    read -r line; case "$line" in *'"initialize"'*) ;; *) exit 1 ;; esac
+    read -r line; case "$line" in *'"initialized"'*) ;; *) exit 1 ;; esac
+    read -r line; case "$line" in *'"id":2,"method":"configRequirements/read"'*) ;; *) exit 1 ;; esac
+    read -r line; case "$line" in *'"id":3,"method":"config/read"'*) ;; *) exit 1 ;; esac
+    requirements=null more='' config='{}'
+    user='{"name":{"type":"user"},"config":{"model":"synthetic"}}'
     case "$mode" in
-      server-extra) list="${list:+$list,}{\"name\":\"other\",\"enabled\":true}" ;;
-      server-disabled) list="${list:+$list,}{\"name\":\"other\",\"enabled\":false}" ;;
-      server-none) list= ;;
-      server-invalid) list='{' ;;
+      managed-requirements) requirements='{"allowedSandboxModes":["read-only"]}' ;;
+      managed-system) config='{"mcp_servers":{"other":{"command":"other"}}}' ;;
+      managed-device) more=',{"name":{"type":"mdm"},"config":{"model_provider":"other"}}' ;;
+      managed-two-users) more=",$user" ;;
+      managed-exit) exit 0 ;;
+      managed-hang) exec /bin/sleep 20 ;;
+      managed-invalid) echo '{' ;;
     esac
-    echo "[$list]"
-    test "$mode" != server-exit
+    echo '{"id":1,"result":{}}'
+    echo '{"method":"configWarning","params":{}}'
+    if test "$mode" = managed-error; then
+        echo '{"id":2,"error":{}}'
+        echo '{"id":3,"error":{}}'
+    else
+        printf '{"id":2,"result":{"requirements":%s}}\n' "$requirements"
+        printf '{"id":3,"result":{"layers":[%s,{"name":{"type":"system"},"config":%s}%s]}}\n' "$user" "$config" "$more"
+    fi
+    # Like the real server, stay until the input ends.
+    cat > /dev/null
     exit
 fi
 test "$*" = "exec --strict-config --ephemeral --skip-git-repo-check --ignore-rules --json -"
@@ -76,7 +95,7 @@ item completed 0 error
 echo '{"type":"turn.started"}'
 item completed 1 reasoning
 case "$mode" in
-  success|server-disabled) say 2 COMMENT; call 3; say 4 RESPONSE_MARKER; echo "$completed" ;;
+  success) say 2 COMMENT; call 3; say 4 RESPONSE_MARKER; echo "$completed" ;;
   two-messages) say 2 DRAFT; say 3 RESPONSE_MARKER; echo "$completed" ;;
   continued) say 2 DRAFT; say 3 DRAFT; say 4 RESPONSE_MARKER; echo "$completed" ;;
   phased) phase 2 commentary COMMENT; phase 3 final_answer RESPONSE_MARKER; echo "$completed" ;;
