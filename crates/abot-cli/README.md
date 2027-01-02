@@ -46,9 +46,9 @@ Run `abot validate brief`, inspect the declaration, then use its SHA-256 with `a
 
 # Run Claude Code or Codex as an agent
 
-Use a trusted Claude Code or Codex installation and non-private input. **The host runs as the current user without an operating system sandbox. Claude Code has the key in its environment. Codex gets only a token for the run. Network egress has not been checked.** The gateway uses plain HTTP. A private working directory and disabled tools do not restrict what the executable itself can do.
+Use a trusted Claude Code or Codex installation and non-private input. **The host runs as the current user without an operating system sandbox. Claude Code has the key in its environment. Codex gets only a token for the run. Nothing stops the host from contacting other machines.** In a check on macOS, the pinned versions tried to reach only the gateway or the local relay, as [described below](#check-network-destinations). The gateway uses plain HTTP. A private working directory and disabled tools do not restrict what the executable itself can do.
 
-Set `run.runner = "agent"`, `run.kind = "batch"` and `run.pii = false` in the bot declaration. Set `limits.max_turns` to the maximum number of model requests. List only the read-only tools you need in `access.mcp_tools`, for example `["abot_show"]`. Omit `access.allow_cmds` or use an empty list. Validation rejects commands, including `atask list`, with `forbidden_commands`. Agent runs refuse `pii = true` with `private_input_unsupported` even when the profile says `on_prem = true`.
+Set `run.runner = "agent"`, `run.kind = "batch"` and `run.pii = false` in the bot declaration. Set `limits.max_turns` to the maximum number of model requests. List only the read-only tools you need in `access.mcp_tools`, for example `["abot_show"]`. Omit `access.allow_cmds` or use an empty list. Validation rejects commands, including `atask list`, with `forbidden_commands`. Agent runs refuse `pii = true` with `private_input_unsupported` even when the profile says `on_prem = true`, because no barrier keeps the host from sending the input elsewhere.
 
 Use a matching profile in `$ASUITE_HOME/abot/config.toml`. These values are synthetic.
 
@@ -136,3 +136,31 @@ Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. From an
 | `abot_logs` | `run_id` from `abot_runs` | Timing, known reason, pause state and artifact hash where available. Failed runs have the same `recovery` as in `abot_runs`. |
 
 The server projects metadata only. It never reads artifact bodies or runner profiles for these queries.
+
+## Check network destinations
+
+Repeat this check on macOS when you change a version pin. Use only synthetic input and a loopback stub as the gateway.
+
+This sandbox profile allows everything but makes the kernel log each outbound connection that does not go to the local machine, and each use of the DNS service. Child processes are included.
+
+```text
+(version 1)
+(allow default)
+(allow network-outbound (with report))
+(allow network-outbound (remote ip "localhost:*"))
+```
+
+Save it as `observe.sb`. Watch the log in one terminal and run the bot in another:
+
+```bash
+/usr/bin/log stream --style compact --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "network-outbound"'
+```
+
+```bash
+sandbox-exec -f observe.sb /usr/bin/nc -z -w1 192.0.2.1 10001
+sandbox-exec -f observe.sb abot run <id>
+```
+
+The first command tries an unused documentation address and must appear in the log as `nc`. No line may name `abot`, `claude` or `codex`. Include a run of more than a minute, a refused request and a killed run.
+
+On 2027-01-02, Claude Code 2.1.358 and codex-cli 0.180.0 passed. Started without the settings of `abot`, both tried DNS and port 443 at once. The check only observes. It does not cover Linux, longer runs or connections that a system service makes for the host.
