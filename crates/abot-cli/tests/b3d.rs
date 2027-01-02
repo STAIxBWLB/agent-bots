@@ -109,17 +109,28 @@ fn respond(stream: TcpStream, turn: usize, tool: bool) {
     answer(stream, "200 OK", "text/event-stream", &body);
 }
 
+// The host can delete its temporary files during the scan. Skip only those.
+fn present<T>(result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        result => Some(result.unwrap()),
+    }
+}
+
 fn no_key(dir: &Path) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
+    for entry in present(fs::read_dir(dir)).into_iter().flatten() {
+        let Some(entry) = present(entry) else {
+            continue;
+        };
+        let Some(kind) = present(entry.file_type()) else {
+            continue;
+        };
         if kind.is_dir() {
             no_key(&entry.path());
-        } else if kind.is_file() {
-            assert!(
-                !String::from_utf8_lossy(&fs::read(entry.path()).unwrap())
-                    .contains("SYNTHETIC_TOKEN")
-            );
+        } else if kind.is_file()
+            && let Some(data) = present(fs::read(entry.path()))
+        {
+            assert!(!String::from_utf8_lossy(&data).contains("SYNTHETIC_TOKEN"));
         }
     }
 }

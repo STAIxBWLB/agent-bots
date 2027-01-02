@@ -813,7 +813,13 @@ fn claude_events_require_a_connected_server_and_the_declared_tools() {
         fs::remove_file(&artifact).unwrap();
         f.write("inputs/item", "INPUT_MARKER changed");
         f.write(&format!("{BIN}/mode"), &format!("{mode}\n"));
-        let receipt = f.run(i32::from(!reason.is_empty()));
+        let out = f.run_output();
+        if reason == "agent_failed" {
+            let diagnostic = serde_json::from_slice(&out.stderr).unwrap();
+            assert_hint(&diagnostic, &["abot mcp"]);
+        }
+        let receipt: Value =
+            serde_json::from_slice(&checked(out, i32::from(!reason.is_empty()))).unwrap();
         if reason.is_empty() {
             assert_eq!(receipt["status"], "success", "{mode}");
             assert_eq!(fs::read(&artifact).unwrap(), b"RESPONSE_MARKER");
