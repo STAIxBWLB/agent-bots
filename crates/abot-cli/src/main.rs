@@ -38,7 +38,7 @@ fn next_step(error: Error) -> &'static str {
         }
         Error::TurnLimit => "Check the model request count against max_turns.",
         Error::InvalidProfile => {
-            "Check the run kind and matching profile in the suite abot/config.toml. Set model, and set address to a loopback, private IPv4 or unique local IPv6 address with a port and no zone. Agents support only Claude Code and also need version and binary. Check the binary path, owner and permissions. The path must be absolute and point to an executable owned by you or root with no group or other write access."
+            "Check the run kind and matching profile in the suite abot/config.toml. Set model, and set address to a loopback, private IPv4 or unique local IPv6 address with a port and no zone. Agents also need host, version and binary. Check the binary path, owner and permissions. The path must be absolute and point to an executable owned by you or root with no group or other write access."
         }
         Error::Busy => "Retry after the current run finishes.",
         Error::CleanupFailed => {

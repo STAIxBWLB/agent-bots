@@ -15,4 +15,4 @@ abot-runners = { path = "crates/abot-runners" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "display", "serde"] }

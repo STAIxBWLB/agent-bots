@@ -131,12 +131,15 @@ impl Drop for Group {
     }
 }
 
+/// Collect the output. `watch` sees each line as soon as it is complete, and
+/// an error from it stops the process group.
 pub(super) fn capture(
     command: &mut Command,
     mut input: &[u8],
     deadline: Instant,
     limit: usize,
     lock: &File,
+    watch: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<(i32, Vec<u8>)> {
     let remaining = || {
         check_interrupt()?;
@@ -170,6 +173,7 @@ pub(super) fn capture(
         fcntl_setfl(pipe, flags | OFlags::NONBLOCK).map_err(|_| Error::AgentFailed)?;
     }
     let mut bytes = Vec::new();
+    let mut line = 0;
     let mut chunk = [0; 8192];
     while output.is_some() || writer.is_some() {
         // Check the flag even if a signal arrived between the check and poll,
@@ -193,9 +197,23 @@ pub(super) fn capture(
         let writable = writer.is_some() && !fds[fds.len() - 1].revents().is_empty();
         if readable && let Some(pipe) = &mut output {
             match pipe.read(&mut chunk) {
-                Ok(0) => output = None,
+                Ok(0) => {
+                    output = None;
+                    if line < bytes.len() {
+                        watch(&bytes[line..])?;
+                    }
+                }
                 Ok(n) if bytes.len() + n > limit => return Err(Error::OutputTooLarge),
-                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    let start = bytes.len();
+                    bytes.extend_from_slice(&chunk[..n]);
+                    for end in start..bytes.len() {
+                        if bytes[end] == b'\n' {
+                            watch(&bytes[line..end])?;
+                            line = end + 1;
+                        }
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => (),
                 Err(_) => return Err(Error::AgentFailed),
             }

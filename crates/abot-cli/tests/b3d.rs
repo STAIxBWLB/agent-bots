@@ -1,4 +1,4 @@
-//! Opt-in conformance against a synthetic Messages endpoint. No provider account needed.
+//! Opt-in conformance against a synthetic gateway. No provider account needed.
 mod fixtures;
 use abot_core::Bot;
 use serde_json::{Value, json};
@@ -11,6 +11,15 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TOOL: &str = "mcp__abot__abot_show";
+// The tools codex-cli 0.180.0 always adds, then those it adds with a server.
+const CODEX_ASK: &str = "message_user.request_user_input";
+const CODEX_TOOLS: [&str; 5] = [
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+    CODEX_ASK,
+    "mcp__abot.abot_show",
+];
 const SPEC: &str = r#"
 schema = 1
 id = "brief"
@@ -36,7 +45,7 @@ cooldown_sec = 0
 pause_after_failures = 2
 "#;
 
-fn request(stream: &TcpStream, tools: &[&str]) -> Value {
+fn request(stream: &TcpStream, codex: bool, tools: &[&str]) -> Value {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -46,7 +55,11 @@ fn request(stream: &TcpStream, tools: &[&str]) -> Value {
     while !headers.ends_with("\r\n\r\n") {
         assert!(reader.read_line(&mut headers).unwrap() > 0);
     }
-    assert!(headers.starts_with("POST /v1/messages"));
+    assert!(headers.starts_with(if codex {
+        "POST /v1/responses "
+    } else {
+        "POST /v1/messages"
+    }));
     assert!(
         headers
             .lines()
@@ -65,15 +78,59 @@ fn request(stream: &TcpStream, tools: &[&str]) -> Value {
     let names = sent
         .into_iter()
         .flatten()
-        .map(|t| t["name"].as_str().unwrap())
+        .flat_map(|t| {
+            let name = t["name"].as_str().unwrap().to_owned();
+            match t["tools"].as_array() {
+                Some(group) => group
+                    .iter()
+                    .map(|t| format!("{name}.{}", t["name"].as_str().unwrap()))
+                    .collect(),
+                None => vec![name],
+            }
+        })
         .collect::<Vec<_>>();
     assert_eq!(names, tools);
-    assert!(request["messages"].to_string().contains("INPUT_MARKER"));
+    let prompt = &request[if codex { "input" } else { "messages" }];
+    assert!(prompt.to_string().contains("INPUT_MARKER"));
     request
 }
 
 fn answer(mut stream: TcpStream, status: &str, content_type: &str, body: &str) {
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+fn respond_codex(stream: TcpStream, turn: usize, tool: bool) {
+    let item = if tool {
+        json!({"type":"function_call","id":format!("fc_{turn}"),"call_id":format!("call_{turn}"),
+            "namespace":"mcp__abot","name":"abot_show","arguments":r#"{"id":"brief"}"#})
+    } else {
+        json!({"type":"message","id":format!("msg_{turn}"),"role":"assistant",
+            "content":[{"type":"output_text","text":"Synthetic answer"}]})
+    };
+    let id = format!("resp_{turn}");
+    let usage = json!({"input_tokens":8,"input_tokens_details":null,
+        "output_tokens":4,"output_tokens_details":null,"total_tokens":12});
+    stream_events(
+        stream,
+        &[
+            json!({"type":"response.created","response":{"id":id}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":id,"usage":usage}}),
+        ],
+    );
+}
+
+fn stream_events(stream: TcpStream, events: &[Value]) {
+    let body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>();
+    answer(stream, "200 OK", "text/event-stream", &body);
 }
 
 fn respond(stream: TcpStream, turn: usize, tool: bool) {
@@ -93,21 +150,15 @@ fn respond(stream: TcpStream, turn: usize, tool: bool) {
     let message = json!({"id":format!("msg_{turn}"),"type":"message","role":"assistant",
         "model":"synthetic","content":[],"stop_reason":null,"stop_sequence":null,
         "usage":{"input_tokens":8,"output_tokens":0}});
-    let mut body = String::new();
-    for event in [
+    let events = [
         json!({"type":"message_start","message":message}),
         json!({"type":"content_block_start","index":0,"content_block":block}),
         json!({"type":"content_block_delta","index":0,"delta":delta}),
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":4}}),
         json!({"type":"message_stop"}),
-    ] {
-        body.push_str(&format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap()
-        ));
-    }
-    answer(stream, "200 OK", "text/event-stream", &body);
+    ];
+    stream_events(stream, &events);
 }
 
 // The host can delete its temporary files during the scan. Skip only those.
@@ -150,158 +201,239 @@ impl Drop for Running {
 #[test]
 #[ignore = "requires ABOT_CLAUDE_BIN pointing to Claude Code 2.1.358"]
 fn pinned_claude_against_loopback() {
-    let binary = std::env::var_os("ABOT_CLAUDE_BIN").expect("set ABOT_CLAUDE_BIN");
-    assert!(Path::new(&binary).is_absolute());
-    for mode in ["success", "limit", "unauthorized", "killed", "no-server"] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("work");
-        let private = temp.path().join("private");
-        let bin = root.join("suite/abot/fixtures");
-        fs::create_dir_all(root.join(".abot/bots")).unwrap();
-        fs::create_dir_all(&bin).unwrap();
-        fs::create_dir(&private).unwrap();
-        fs::write(root.join(".abot/bots/brief.toml"), SPEC).unwrap();
-        fs::write(root.join("item"), "INPUT_MARKER").unwrap();
-        fs::write(root.join("SKILL.md"), "Use synthetic data.").unwrap();
-        // abot resolves the skill before it names its own path as the MCP server.
-        // Replacing a copy there makes the server exit at once.
-        let mut abot = PathBuf::from(env!("CARGO_BIN_EXE_abot"));
-        let mut swap = "";
-        if mode == "no-server" {
-            abot = bin.join("abot");
-            fs::copy(env!("CARGO_BIN_EXE_abot"), &abot).unwrap();
-            // Linux reports a replaced executable as "abot (deleted)".
-            for name in ["exits", "abot (deleted)"] {
-                fs::write(
-                    bin.join(name),
-                    "#!/bin/sh\n: > \"${0%/*}/started\"\nexit 1\n",
-                )
-                .unwrap();
-                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
-            }
-            swap = r#"/bin/mv "${0%/*}/exits" "${0%/*}/abot""#;
-        }
-        fs::write(
-            bin.join("askill"),
-            format!("#!/bin/sh\n{swap}\nprintf '{{\"skillMd\":\"%s/SKILL.md\"}}' \"$PWD\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(bin.join("askill"), fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(&binary, bin.join("fake-claude")).unwrap();
-        let stub = TcpListener::bind("127.0.0.1:0").unwrap();
-        stub.set_nonblocking(true).unwrap();
-        let address = stub.local_addr().unwrap().to_string();
-        let profile = fixtures::profile(&root, "claude", "CLAUDECODE = '1'", true)
-            .replace("127.0.0.1:9876", &address);
-        fs::write(root.join("suite/abot/config.toml"), profile).unwrap();
-        let bot = Bot::load(&root, "brief").unwrap();
-        bot.enable(bot.fingerprint()).unwrap();
-        let mut child = Running(Some(
-            Command::new(&abot)
-                .current_dir(&root)
-                .env_clear()
-                .env("PATH", &bin)
-                .env("ASUITE_HOME", root.join("suite"))
-                .env("HOME", &private)
-                .env("TMPDIR", &private)
-                .env("CLAUDE_CONFIG_DIR", &private)
-                .args(["run", "brief"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        ));
-        let mut count = 0;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "host run did not finish");
-            let stream = match stub.accept() {
-                Ok((stream, _)) => stream,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(e) => panic!("{e}"),
-            };
-            count += 1;
-            let tools: &[&str] = if mode == "no-server" { &[] } else { &[TOOL] };
-            let post = request(&stream, tools);
-            no_key(&private);
-            if count == 2 {
-                let messages = post["messages"].to_string();
-                assert!(messages.contains("tool_result") && messages.contains("confirmed"));
-            }
-            match mode {
-                "killed" => {
-                    child.0.as_mut().unwrap().kill().unwrap();
-                    break;
-                }
-                "unauthorized" => {
-                    let body = json!({"type":"error","error":{"type":"authentication_error",
-                        "message":format!("SERVER_MARKER {address}")}});
-                    answer(
-                        stream,
-                        "401 Unauthorized",
-                        "application/json",
-                        &body.to_string(),
-                    );
-                }
-                _ => respond(stream, count, mode == "limit" && count <= 2),
-            }
-        }
-        let output = child.0.take().unwrap().wait_with_output().unwrap();
-        for bytes in [&output.stdout, &output.stderr] {
-            let text = String::from_utf8_lossy(bytes);
-            for secret in ["SYNTHETIC_TOKEN", "synthetic-key-file", "MARKER", &address] {
-                assert!(!text.contains(secret));
-            }
-        }
-        assert_eq!(
-            count,
-            if mode == "limit" { 2 } else { 1 },
-            "{mode}: {output:?}"
-        );
-        let artifact = root.join("out/brief.md");
-        if mode == "killed" {
-            // The guard holds the lock until the orphaned process group is stopped.
-            let lock = fs::File::open(root.join(".abot/state/brief.lock")).unwrap();
-            let start = Instant::now();
-            while lock.try_lock().is_err() {
-                assert!(start.elapsed() < Duration::from_secs(2));
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(fs::read_dir(&private).unwrap().next().is_some());
-            assert!(!artifact.exists());
-        } else {
-            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
-            if mode == "success" {
-                assert!(output.status.success(), "{receipt}");
-                assert_eq!(
-                    fs::read_to_string(artifact).unwrap().trim(),
-                    "Synthetic answer"
-                );
-            } else {
-                assert_eq!(output.status.code(), Some(1));
-                assert_eq!(
-                    receipt["reason"],
-                    if mode == "limit" {
-                        "turn_limit"
-                    } else {
-                        "agent_failed"
-                    }
-                );
-                assert!(!artifact.exists());
-                let state = fs::read(root.join(".abot/state/brief.json")).unwrap();
-                let state: Value = serde_json::from_slice(&state).unwrap();
-                assert!(state["checkpoint"].is_null());
-            }
-            assert!(fs::read_dir(&private).unwrap().next().is_none());
-        }
-        if mode == "no-server" {
-            assert!(bin.join("started").exists());
-        }
-        fs::remove_file(root.join("synthetic-key-file")).unwrap();
-        no_key(temp.path());
+    for mode in [
+        "success",
+        "no-tools",
+        "limit",
+        "unauthorized",
+        "killed",
+        "no-server",
+    ] {
+        conformance("claude", mode, "synthetic");
     }
+}
+
+#[test]
+#[ignore = "requires ABOT_CODEX_BIN pointing to the native codex-cli 0.180.0"]
+fn pinned_codex_against_loopback() {
+    for (mode, model) in [
+        ("success", "synthetic"),
+        // Codex has its own settings for these names, with other tools.
+        ("success", "gpt-5.5"),
+        ("success", "gpt-6.3-astra"),
+        ("no-tools", "gpt-5.5"),
+        ("limit", "gpt-5.5"),
+        ("unauthorized", "synthetic"),
+        ("killed", "synthetic"),
+        ("no-server", "synthetic"),
+    ] {
+        conformance("codex", mode, model);
+    }
+}
+
+// Codex gives the server its own process group, so look for it by its workspace.
+fn servers(root: &Path) -> usize {
+    let out = Command::new("/bin/ps")
+        .args(["-axww", "-o", "command="])
+        .output()
+        .unwrap();
+    let needle = format!("mcp --root {}", root.canonicalize().unwrap().display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(&needle))
+        .count()
+}
+
+fn conformance(host: &str, mode: &str, model: &str) {
+    let codex = host == "codex";
+    let (variable, marker) = if codex {
+        ("ABOT_CODEX_BIN", "CODEX_THREAD_ID = 'synthetic'")
+    } else {
+        ("ABOT_CLAUDE_BIN", "CLAUDECODE = '1'")
+    };
+    let binary = std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable}"));
+    assert!(Path::new(&binary).is_absolute());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    let private = temp.path().join("private");
+    let bin = root.join("suite/abot/fixtures");
+    fs::create_dir_all(root.join(".abot/bots")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&private).unwrap();
+    let spec = if mode == "no-tools" {
+        SPEC.replace("[\"abot_show\"]", "[]")
+    } else {
+        SPEC.to_owned()
+    };
+    fs::write(root.join(".abot/bots/brief.toml"), spec).unwrap();
+    fs::write(root.join("item"), "INPUT_MARKER").unwrap();
+    fs::write(root.join("SKILL.md"), "Use synthetic data.").unwrap();
+    // abot resolves the skill before it names its own path as the MCP server.
+    // Replacing a copy there makes the server exit at once.
+    let mut abot = PathBuf::from(env!("CARGO_BIN_EXE_abot"));
+    let mut swap = "";
+    if mode == "no-server" {
+        abot = bin.join("abot");
+        fs::copy(env!("CARGO_BIN_EXE_abot"), &abot).unwrap();
+        // Linux reports a replaced executable as "abot (deleted)".
+        for name in ["exits", "abot (deleted)"] {
+            fs::write(
+                bin.join(name),
+                "#!/bin/sh\n: > \"${0%/*}/started\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        swap = r#"/bin/mv "${0%/*}/exits" "${0%/*}/abot""#;
+    }
+    fs::write(
+        bin.join("askill"),
+        format!("#!/bin/sh\n{swap}\nprintf '{{\"skillMd\":\"%s/SKILL.md\"}}' \"$PWD\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("askill"), fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&binary, bin.join(format!("fake-{host}"))).unwrap();
+    let stub = TcpListener::bind("127.0.0.1:0").unwrap();
+    stub.set_nonblocking(true).unwrap();
+    let address = stub.local_addr().unwrap().to_string();
+    let profile = fixtures::profile(&root, host, marker, true)
+        .replace("127.0.0.1:9876", &address)
+        .replace("model = 'synthetic'", &format!("model = '{model}'"));
+    fs::write(root.join("suite/abot/config.toml"), profile).unwrap();
+    let bot = Bot::load(&root, "brief").unwrap();
+    bot.enable(bot.fingerprint()).unwrap();
+    let mut child = Running(Some(
+        Command::new(&abot)
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &bin)
+            .env("ASUITE_HOME", root.join("suite"))
+            .env("HOME", &private)
+            .env("TMPDIR", &private)
+            .env("CLAUDE_CONFIG_DIR", &private)
+            .args(["run", "brief"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let mut count = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "host run did not finish");
+        let stream = match stub.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        count += 1;
+        // Another request can start before the kill of a looping Codex lands.
+        if codex && mode == "limit" && count > 2 {
+            continue;
+        }
+        let tools: &[&str] = match (codex, mode) {
+            (true, "no-tools") => &[CODEX_ASK],
+            (true, _) => &CODEX_TOOLS,
+            (false, "no-server" | "no-tools") => &[],
+            (false, _) => &[TOOL],
+        };
+        let post = request(&stream, codex, tools);
+        assert_eq!(post["model"], model);
+        no_key(&private);
+        if count == 2 {
+            let (field, result) = if codex {
+                ("input", "function_call_output")
+            } else {
+                ("messages", "tool_result")
+            };
+            let messages = post[field].to_string();
+            assert!(messages.contains(result) && messages.contains("confirmed"));
+        }
+        match mode {
+            "killed" => {
+                assert!(!codex || servers(&root) == 1);
+                child.0.as_mut().unwrap().kill().unwrap();
+                break;
+            }
+            "unauthorized" => {
+                let body = json!({"type":"error","error":{"type":"authentication_error",
+                        "message":format!("SERVER_MARKER {address}")}});
+                answer(
+                    stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    &body.to_string(),
+                );
+            }
+            _ if codex => respond_codex(stream, count, mode == "limit"),
+            _ => respond(stream, count, mode == "limit" && count <= 2),
+        }
+    }
+    let output = child.0.take().unwrap().wait_with_output().unwrap();
+    let ended = Instant::now();
+    while servers(&root) > 0 {
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "{mode}: server left"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        for secret in ["SYNTHETIC_TOKEN", "synthetic-key-file", "MARKER", &address] {
+            assert!(!text.contains(secret));
+        }
+    }
+    match (codex, mode) {
+        (true, "limit") => assert!(count >= 2, "{output:?}"),
+        // Codex stops before the request. Claude Code sends one without tools.
+        (true, "no-server") => assert_eq!(count, 0, "{output:?}"),
+        (false, "limit") => assert_eq!(count, 2, "{output:?}"),
+        _ => assert_eq!(count, 1, "{mode}: {output:?}"),
+    }
+    let artifact = root.join("out/brief.md");
+    if mode == "killed" {
+        // The guard holds the lock until the orphaned process group is stopped.
+        let lock = fs::File::open(root.join(".abot/state/brief.lock")).unwrap();
+        let start = Instant::now();
+        while lock.try_lock().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fs::read_dir(&private).unwrap().next().is_some());
+        assert!(!artifact.exists());
+    } else {
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if matches!(mode, "success" | "no-tools") {
+            assert!(output.status.success(), "{receipt}");
+            assert_eq!(
+                fs::read_to_string(artifact).unwrap().trim(),
+                "Synthetic answer"
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(
+                receipt["reason"],
+                if mode == "limit" {
+                    "turn_limit"
+                } else {
+                    "agent_failed"
+                }
+            );
+            assert!(!artifact.exists());
+            let state = fs::read(root.join(".abot/state/brief.json")).unwrap();
+            let state: Value = serde_json::from_slice(&state).unwrap();
+            assert!(state["checkpoint"].is_null());
+        }
+        assert!(fs::read_dir(&private).unwrap().next().is_none());
+    }
+    if mode == "no-server" {
+        assert!(bin.join("started").exists());
+    }
+    fs::remove_file(root.join("synthetic-key-file")).unwrap();
+    no_key(temp.path());
 }

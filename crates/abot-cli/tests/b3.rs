@@ -68,13 +68,21 @@ printf '{"skillMd":"%s/SKILL.md"}' "$dir"
     );
 }
 
-fn agent(root: &Path) {
+fn agent(root: &Path, host: &str) {
     let bin = root.join(BIN);
-    executable(bin.join("fake-claude"), include_str!("fixtures/host.sh"));
+    let (script, marker) = if host == "codex" {
+        (
+            include_str!("fixtures/codex.sh"),
+            "CODEX_THREAD_ID = 'fixture-b2'",
+        )
+    } else {
+        (include_str!("fixtures/host.sh"), "CLAUDECODE = '1'")
+    };
+    executable(bin.join(format!("fake-{host}")), script);
     fs::write(bin.join("mode"), "success\n").unwrap();
     fs::write(
         root.join("suite/abot/config.toml"),
-        fixtures::profile(root, "claude", "CLAUDECODE = '1'", true),
+        fixtures::profile(root, host, marker, true),
     )
     .unwrap();
 }
@@ -138,7 +146,7 @@ fn t1_snapshot_items_and_private_output() {
         fs::write(root.join(path), "INPUT_MARKER").unwrap();
     }
     resolver(&root.join(BIN));
-    agent(root);
+    agent(root, "codex");
     let response = checked(cli(root).args(["run", "brief"]).output().unwrap(), 0);
     assert_eq!(response["status"], "success");
     assert!(response.get("items").is_none());
@@ -232,7 +240,7 @@ fn t2_seven_days_across_all_adapters() {
         assert!(status.success());
         return;
     }
-    for host in ["chat", "claude"] {
+    for host in ["chat", "claude", "codex"] {
         replay(host);
     }
 }
@@ -303,7 +311,7 @@ fn replay(host: &str) {
     let temp = fixture(&spec);
     let root = temp.path();
     if !chat {
-        agent(root);
+        agent(root, host);
     }
     let runner = OfflineRunner {
         config: root.join("suite/abot/config.toml"),

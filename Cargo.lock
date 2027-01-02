@@ -11,6 +11,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
