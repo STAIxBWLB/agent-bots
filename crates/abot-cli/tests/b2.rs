@@ -52,6 +52,7 @@ fn clean(bytes: &[u8]) {
         !data.contains("SYNTHETIC_TOKEN")
             && !data.contains("synthetic-key-file")
             && !data.contains("127.0.0.1")
+            && !data.contains("::ffff:7f00:1")
     );
     assert!(!data.contains("MARKER") && !data.contains("fixture-b2") && !data.contains("스레드"));
 }
@@ -855,6 +856,8 @@ fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
         ("address", "invalid_output"),
         ("bare-ip", "invalid_output"),
         ("mapped-ip", "invalid_output"),
+        // The size limit applies before the address check.
+        ("long-address", "output_too_large"),
     ] {
         let f = Fixture::new();
         f.profile("claude", HOSTS[0].1, true, mode);
@@ -972,6 +975,6 @@ fn gateway_prefix_in_other_addresses_is_not_a_secret() {
     assert_eq!(f.run(0)["status"], "success");
     assert_eq!(
         fs::read_to_string(f.root().join("out/brief.md")).unwrap(),
-        "127.0.0.10, 127.0.0.123:9876 and ::ffff:7f00:1:9877"
+        "127.0.0.10, 127.0.0.123:9876 and ::ffff:7f00:10:9876"
     );
 }
