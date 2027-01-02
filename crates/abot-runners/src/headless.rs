@@ -140,7 +140,7 @@ impl Profile {
         )?;
         let text = claude::result(code, &bytes, agent.tools)?;
         if text.contains(&token)
-            || mentions_gateway(&text, address.ip())
+            || mentions_gateway(&text, address)
             || text.contains(key_file.to_str().ok_or(Error::InvalidProfile)?)
         {
             return Err(Error::InvalidOutput);
@@ -149,19 +149,101 @@ impl Profile {
     }
 }
 
-fn mentions_gateway(text: &str, gateway: IpAddr) -> bool {
-    let gateway = gateway.to_canonical();
-    let literal = gateway.to_string();
-    // Distinguish complete addresses that share a prefix. For malformed
-    // fragments, keep refusing a literal echo rather than guessing its bounds.
-    text.split(|c: char| match gateway {
-        IpAddr::V4(_) => !(c.is_ascii_digit() || c == '.'),
-        IpAddr::V6(_) => !(c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+fn mentions_gateway(text: &str, gateway: SocketAddr) -> bool {
+    let ip = gateway.ip().to_canonical();
+    let literal = ip.to_string();
+    let hex = |c: char| c.is_ascii_hexdigit();
+    let dotted = ip.is_ipv4()
+        && text
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map(|part| part.trim_matches('.'))
+            .any(|part| parse_ip(part).map_or(part.contains(&literal), |found| found == ip));
+    // An IPv4 gateway can also be written as a mapped IPv6 address.
+    dotted
+        || text
+            .split(|c: char| !(hex(c) || matches!(c, ':' | '.')))
+            .filter(|part| part.contains(':'))
+            .any(|part| {
+                let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                let (before, after) = (&text[..start], &text[start + part.len()..]);
+                let words = trim_punctuation(whole_words(before, part, after));
+                let found = [trim_punctuation(part), words].map(parse_ip);
+                // A malformed fragment is refused if it holds the literal, unless the last group is longer.
+                let mut echoes = part.match_indices(&literal);
+                found.contains(&Some(ip))
+                    || found == [None, None]
+                        && ip.is_ipv6()
+                        && echoes.any(|(at, _)| !part[at + literal.len()..].starts_with(hex))
+                    || precedes_port(part, ip, gateway.port()) && !bracketed_host(before, after)
+            })
+}
+
+fn parse_ip(text: &str) -> Option<IpAddr> {
+    text.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+/// Whether closed brackets hold a complete address, in a URL or before a port.
+/// The text of a Markdown link does not count.
+fn bracketed_host(before: &str, after: &str) -> bool {
+    let Some(before) = before.strip_suffix('[') else {
+        return false;
+    };
+    // Stopping at `@` and brackets keeps a repeated scan linear.
+    let user = |c: char| !matches!(c, '/' | '@' | '[' | ']') && !c.is_whitespace();
+    let authority = match before.strip_suffix('@') {
+        Some(name) => name.trim_end_matches(user),
+        None => before,
+    };
+    let port = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    after.strip_prefix(']').is_some_and(|after| {
+        after.strip_prefix(':').is_some_and(port)
+            || authority.ends_with("//") && !after.starts_with('(')
     })
-    .any(|part| match part.trim_matches('.').parse::<IpAddr>() {
-        Ok(ip) => ip == gateway,
-        Err(_) => part.contains(&literal),
+}
+
+/// Finds `ip:port` without brackets. The port can also be read as an address
+/// group, and a label in front as more groups. Both count as an echo.
+fn precedes_port(part: &str, ip: IpAddr, port: u16) -> bool {
+    let port = port.to_string();
+    part.match_indices(':').any(|(at, _)| {
+        let rest = part[at + 1..].trim_start_matches('0');
+        rest.strip_prefix(&port)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_hexdigit()))
+            // No spelling of an address is longer than 45 bytes.
+            && (at.saturating_sub(45)..at)
+                .filter(|&start| start == 0 || matches!(part.as_bytes()[start - 1], b':' | b'.'))
+                .any(|start| parse_ip(&part[start..at]) == Some(ip))
     })
+}
+
+/// Drops an outer group that is only part of a word, such as the `e` of `error`.
+fn whole_words<'a>(before: &str, mut part: &'a str, after: &str) -> &'a str {
+    let word = |c: char| c.is_ascii_alphanumeric();
+    if before.ends_with(word)
+        && let Some(at) = part.find([':', '.'])
+        && (!part[at..].starts_with("::") || part[at..].starts_with(":::"))
+    {
+        part = &part[at..];
+    }
+    if after.starts_with(word)
+        && let Some(at) = part.rfind([':', '.'])
+        && (!part[..=at].ends_with("::") || part[..=at].ends_with(":::"))
+    {
+        part = &part[..=at];
+    }
+    part
+}
+
+/// Removes sentence punctuation but keeps a leading or trailing `::`.
+fn trim_punctuation(part: &str) -> &str {
+    let mut part = part.trim_matches('.');
+    if !part.starts_with("::") || part.starts_with(":::") {
+        part = part.strip_prefix(':').unwrap_or(part);
+    }
+    if !part.ends_with("::") || part.ends_with(":::") {
+        part = part.strip_suffix(':').unwrap_or(part);
+    }
+    part.trim_matches('.')
 }
 
 mod claude {
@@ -299,21 +381,141 @@ mod tests {
 
     #[test]
     fn gateway_echoes_distinguish_literal_addresses_and_ports() {
-        let ip = "10.0.0.1".parse().unwrap();
-        assert!(mentions_gateway("http://10.0.0.1:8080/", ip));
-        assert!(mentions_gateway("Gateway 10.0.0.1.", ip));
+        let gateway = "10.0.0.1:8080".parse().unwrap();
+        assert!(mentions_gateway("http://10.0.0.1:8080/", gateway));
+        assert!(mentions_gateway("Gateway 10.0.0.1.", gateway));
         assert!(!mentions_gateway(
             "110.0.0.1:8080, 10.0.0.10, 10.0.0.123",
-            ip
+            gateway
         ));
         assert!(mentions_gateway(
             "10.0.0.1",
-            "::ffff:10.0.0.1".parse().unwrap()
+            "[::ffff:10.0.0.1]:8080".parse().unwrap()
         ));
-        let ip = "fd00::1".parse().unwrap();
-        assert!(mentions_gateway("http://[fd00::1]:8080/", ip));
-        assert!(mentions_gateway("Address FD00:0::1.", ip));
-        assert!(!mentions_gateway("fd00::10, [fd00::100]:8080", ip));
+        let gateway = "[fd00::1]:8080".parse().unwrap();
+        for text in [
+            "http://[fd00::1]:8080/",
+            "Address FD00:0::1.",
+            "fd00::1:8080",
+            "http://fd00::1:8080/v1",
+            "Address FD00:0::1:8080.",
+            "fd00:0:0:0:0:0:0:1:8080",
+            "Address FD00:0::1:8080: unavailable",
+            "gateway:FD00:0::1:8080",
+            "FD00:0::1: unavailable",
+            "[FD00:0::1:8080](https://example.com)",
+            "@[fd00::1:8080](https://example.com)",
+            "http://[fd00::1:8080](https://example.com)",
+            "http://[fd00::1:8080",
+            "http://[fd00::1:8080 timed out",
+            "Connecting...fd00::1:8080: timeout",
+            "fd00::1:08080",
+            "fd00::1:80800",
+            // A label of hexadecimal letters looks like more address groups.
+            "db:fd00::1:8080",
+            "2001:db8:fd00::1:8080",
+            "2001:db8:fd00::1:8080/128",
+        ] {
+            assert!(mentions_gateway(text, gateway), "{text}");
+        }
+        for text in [
+            "fd00::10, [fd00::100]:8080",
+            "fd00::10:8080, fd00::2:8080",
+            "fd00::1:80, fd00::1:9090",
+            "fd00::10:18080, fd00::1:808, 2001:db8:fd00::1:9090",
+            "fd00::10: unavailable",
+            // Without the port, this is a complete address of another host.
+            "db:fd00::1, 2001:db8:fd00::1",
+            "http://[fd00::1:8080]:8443/",
+            "http://[fd00::1:8080]/",
+            "[fd00::1:8080]:8443",
+        ] {
+            assert!(!mentions_gateway(text, gateway), "{text}");
+        }
+    }
+
+    #[test]
+    fn ipv6_gateway_echoes_are_found_in_every_position() {
+        for (gateway, spellings, others) in [
+            (
+                "[fd00::1]:8080",
+                &["fd00::1", "FD00:0::1", "fd00:0:0:0:0:0:0:1"][..],
+                &["fd00::10", "fd00::2", "fd00:1::1", "2001:db8::1"][..],
+            ),
+            (
+                "[::1]:8080",
+                &["::1", "0:0::1", "0:0:0:0:0:0:0:1"],
+                &["::10", "::2", "fd00::1", "2001:db8::1"],
+            ),
+            (
+                "[::ffff:a00:1]:8080",
+                &["::ffff:a00:1", "::FFFF:0A00:1", "::ffff:10.0.0.1"],
+                &["::ffff:a00:10", "::ffff:a00:2", "::ffff:10.0.0.10"],
+            ),
+            (
+                "10.0.0.1:8080",
+                &["::ffff:a00:1", "0:0::ffff:a00:1", "::ffff:10.0.0.1"],
+                &["::ffff:a00:10", "::ffff:a00:2", "::ffff:10.0.0.10"],
+            ),
+        ] {
+            let gateway = gateway.parse().unwrap();
+            // The label "node" ends in hexadecimal letters, and "error" starts with one.
+            for before in [
+                "", "at ", "(", "gateway:", "node:", "http://", "wait...", "Done...", "주소",
+            ] {
+                for after in [
+                    "",
+                    " ok",
+                    ".",
+                    ")",
+                    ":",
+                    ": ok",
+                    ":error",
+                    "...error",
+                    ".:",
+                    "/v1",
+                    "입니다",
+                ] {
+                    for (hosts, expected) in [(spellings, true), (others, false)] {
+                        for host in hosts {
+                            for port in ["", ":8080", ":08080"] {
+                                // A malformed address holding the text `::1` is refused.
+                                if !expected && port == ":08080" {
+                                    continue;
+                                }
+                                let text = format!("{before}{host}{port}{after}");
+                                assert_eq!(mentions_gateway(&text, gateway), expected, "{text}");
+                            }
+                        }
+                    }
+                }
+            }
+            for host in spellings {
+                for text in [
+                    format!("http://[{host}]:8080/"),
+                    format!("http://[{host}]/"),
+                    format!("[{host}:8080](https://example.com)"),
+                ] {
+                    assert!(mentions_gateway(&text, gateway), "{text}");
+                }
+            }
+        }
+        // In these brackets, the last group belongs to the address.
+        for (gateway, host) in [
+            ("[fd00::1]:8080", "fd00::1:8080"),
+            ("[::1]:8080", "::1:8080"),
+            ("10.0.0.1:8080", "::ffff:a00:1:8080"),
+        ] {
+            let gateway = gateway.parse().unwrap();
+            for text in [
+                format!("http://[{host}]/"),
+                format!("http://[{host}]:8443/"),
+                format!("ssh://git@[{host}]/repo.git"),
+                format!("[{host}]:8443"),
+            ] {
+                assert!(!mentions_gateway(&text, gateway), "{text}");
+            }
+        }
     }
 
     #[test]

@@ -84,25 +84,38 @@ case "$mode" in
   key) result="text $ANTHROPIC_AUTH_TOKEN" ;;
   address) result="text $ANTHROPIC_BASE_URL" ;;
   bare-ip) result="Gateway 127.0.0.1." ;;
-  other-hosts) result="127.0.0.10 and 127.0.0.123:9876" ;;
+  other-hosts) result="127.0.0.10, 127.0.0.123:9876 and ::ffff:7f00:1:9877" ;;
+  mapped-ip) result="Gateway ::ffff:7f00:1:9876" ;;
   key-file) result="text ${bin%/suite/abot/fixtures}/synthetic-key-file" ;;
   success|write-first|mcp-*|tool-*|init-*|result-*|stream-*) ;;
   *) exit 1 ;;
 esac
 reply=$(printf '{"type":"result","subtype":"%s","is_error":%s,"permission_denials":%s,"result":"%s","num_turns":3}' "$subtype" "$error" "$denials" "$result")
 # The real host emits an event before init and message events after it.
-echo '{"type":"system","subtype":"ui_invalidate"}'
-test "$mode" = init-missing || echo "$init"
+stream() {
+    echo '{"type":"system","subtype":"ui_invalidate"}'
+    test "$mode" = init-missing || echo "$init"
+    case "$mode" in
+      init-twice) echo "$init" ;;
+      result-twice) echo "$reply" ;;
+      stream-*) printf "{\"type\":\"assistant\",\"text\":\"%${pad}s\"}\n" '' ;;
+    esac
+    echo '{"type":"assistant"}'
+    test "$mode" = result-missing || echo "$reply"
+    case "$mode" in
+      result-early) echo '{"type":"assistant"}' ;;
+      result-cut) printf '{"type":' ;;
+    esac
+}
+pad=1
 case "$mode" in
-  init-twice) echo "$init" ;;
-  result-twice) echo "$reply" ;;
-  stream-long) printf '{"type":"assistant","text":"%2000000s"}\n' '' ;;
-  stream-over) printf '{"type":"assistant","text":"%17000000s"}\n' '' ;;
+  stream-max) size=16777216 ;;
+  stream-over) size=16777217 ;;
+  *) size= ;;
 esac
-echo '{"type":"assistant"}'
-test "$mode" = result-missing || echo "$reply"
-case "$mode" in
-  result-early) echo '{"type":"assistant"}' ;;
-  result-cut) printf '{"type":' ;;
-esac
+if test -n "$size"; then
+    pad=$((size - $(stream | wc -c) + 1))
+    stream | wc -c > "$bin/bytes"
+fi
+stream
 exit "$code"

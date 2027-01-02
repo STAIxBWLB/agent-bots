@@ -60,8 +60,9 @@ fn request(stream: &TcpStream, tools: &[&str]) -> Value {
     let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
     let request: Value = serde_json::from_slice(&body).unwrap();
-    let names = request["tools"]
-        .as_array()
+    // No tools may be sent as a missing field or an empty list, and nothing else.
+    let sent = request.get("tools").map(|t| t.as_array().unwrap());
+    let names = sent
         .into_iter()
         .flatten()
         .map(|t| t["name"].as_str().unwrap())
