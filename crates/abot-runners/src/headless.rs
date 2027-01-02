@@ -1,19 +1,20 @@
 //! Run one pinned host for the entire tool loop. The parent alone publishes output.
+use super::relay::Relay;
 use abot_core::{Agent, Error, MAX_INPUT, MAX_OUTPUT, Request, Result, status::TOOLS};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 // Covers every event in the tool loop. `MAX_OUTPUT` limits the reply.
 const MAX_EVENTS: usize = 16 * MAX_INPUT;
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Host {
     Claude,
@@ -92,8 +93,7 @@ impl Profile {
         }
         let (key, value) = self.marker()?;
         let address = self.address.ok_or(Error::InvalidProfile)?;
-        if matches!(self.host, Host::Codex)
-            || !super::allowed_address(address)
+        if !super::allowed_address(address)
             || self.model.trim().is_empty()
             || self.model.starts_with('-')
             || self.version.is_empty()
@@ -105,14 +105,27 @@ impl Profile {
         let skill = super::resolve(request.skill, deadline, Some((key, value)), request.lock)?;
         let executable = self.binary()?;
         let home = request.private_dir;
-        let mut probe = Command::new(&executable);
-        probe.env_clear().current_dir(home).arg("--version");
+        fs::create_dir(home.join("config"))?;
+        fs::create_dir(home.join("tmp"))?;
+        let mut probe = match self.host {
+            Host::Claude => {
+                let mut probe = Command::new(&executable);
+                probe.env_clear().current_dir(home);
+                probe
+            }
+            Host::Codex => codex::command(&executable, home),
+        };
+        probe.arg("--version");
         let (code, version) =
             super::process::capture(&mut probe, &[], deadline, 4096, request.lock)?;
         if code != 0 {
             return Err(Error::AgentFailed);
         }
-        if version.trim_ascii_end() != format!("{} (Claude Code)", self.version).as_bytes() {
+        let expected = match self.host {
+            Host::Claude => format!("{} (Claude Code)", self.version),
+            Host::Codex => format!("codex-cli {}", self.version),
+        };
+        if version.trim_ascii_end() != expected.as_bytes() {
             return Err(Error::HostVersionMismatch);
         }
         let key_file = self
@@ -120,7 +133,7 @@ impl Profile {
             .as_deref()
             .ok_or(Error::CredentialUnavailable)?;
         let token = super::read_key(key_file)?;
-        let mut command = Command::new(executable);
+        let mut command = Command::new(&executable);
         command
             .env_clear()
             .current_dir(home)
@@ -128,17 +141,65 @@ impl Profile {
             .env(key, value)
             .env("HOME", home)
             .env("TMPDIR", home.join("tmp"));
-        fs::create_dir(home.join("tmp"))?;
-        claude::configure(&mut command, home, agent, &self.model, address, &token)?;
+        let relay = match self.host {
+            Host::Claude => {
+                claude::configure(&mut command, home, agent, &self.model, address, &token)?;
+                None
+            }
+            Host::Codex => {
+                // Codex has no request limit, and its events do not show every
+                // request. It reaches the gateway only through a counting relay.
+                let relay = Relay::start(address, &token, agent.max_turns)?;
+                codex::configure(
+                    &mut command,
+                    home,
+                    agent,
+                    &self.model,
+                    relay.address(),
+                    relay.token(),
+                )?;
+                Some(relay)
+            }
+        };
+        if matches!(self.host, Host::Codex) {
+            codex::check_settings(&executable, home, deadline, request.lock)?;
+        }
         let input = json!({"skill":skill,"task":request.task,"input":request.input}).to_string();
-        let (code, bytes) = super::process::capture(
-            &mut command,
-            input.as_bytes(),
-            deadline,
-            MAX_EVENTS,
-            request.lock,
-        )?;
-        let text = claude::result(code, &bytes, agent.tools)?;
+        let mut turn = codex::Turn::default();
+        let within_limit = || match &relay {
+            Some(relay) if relay.exceeded() => Err(Error::TurnLimit),
+            _ => Ok(()),
+        };
+        let mut exchange = || {
+            super::process::exchange(
+                &mut command,
+                input.as_bytes(),
+                false,
+                deadline,
+                MAX_EVENTS,
+                request.lock,
+                &mut |line| {
+                    within_limit()?;
+                    match (self.host, line) {
+                        (Host::Codex, Some(line)) => turn.event(line),
+                        _ => Ok(()),
+                    }
+                },
+            )
+        };
+        let ended = match &relay {
+            Some(relay) => relay.serve(exchange),
+            None => exchange(),
+        };
+        // The host can end in any way, even with success, right after the refusal.
+        if !matches!(ended, Err(Error::Timeout | Error::Interrupted)) {
+            within_limit()?;
+        }
+        let (code, bytes) = ended?;
+        let text = match self.host {
+            Host::Claude => claude::result(code, &bytes, agent.tools)?,
+            Host::Codex => turn.result(code)?,
+        };
         // The address check is slow on very long text, so bound the reply first.
         if text.len() > MAX_OUTPUT {
             return Err(Error::OutputTooLarge);
@@ -216,10 +277,17 @@ fn contains_ip(run: &str, glued: (bool, bool), ip: IpAddr) -> bool {
     })
 }
 
+/// The command and arguments of the bundled read-only MCP server.
+fn server(agent: &Agent<'_>) -> Result<Value> {
+    let abot = std::env::current_exe()?;
+    Ok(json!({
+        "command": abot.to_str().ok_or(Error::InvalidProfile)?,
+        "args": ["mcp", "--root", agent.root.to_str().ok_or(Error::InvalidProfile)?]
+    }))
+}
+
 mod claude {
     use super::*;
-    use serde_json::Value;
-    use std::path::Path;
 
     pub(super) fn configure(
         command: &mut Command,
@@ -230,15 +298,10 @@ mod claude {
         token: &str,
     ) -> Result<()> {
         let config = home.join("config");
-        fs::create_dir(&config)?;
         let servers = if agent.tools.is_empty() {
             json!({})
         } else {
-            let abot = std::env::current_exe()?;
-            json!({"abot":{
-                "command": abot.to_str().ok_or(Error::InvalidProfile)?,
-                "args": ["mcp", "--root", agent.root.to_str().ok_or(Error::InvalidProfile)?]
-            }})
+            json!({"abot": server(agent)?})
         };
         fs::write(
             home.join("host.json"),
@@ -342,6 +405,214 @@ mod claude {
         connected
             && tools.iter().all(|tool| expected.contains(tool))
             && expected.iter().all(|tool| tools.contains(tool))
+    }
+}
+
+mod codex {
+    use super::*;
+
+    const KEY: &str = "ABOT_GATEWAY_KEY";
+
+    pub(super) fn configure(
+        command: &mut Command,
+        home: &Path,
+        agent: &Agent<'_>,
+        model: &str,
+        address: SocketAddr,
+        token: &str,
+    ) -> Result<()> {
+        // Codex warns if this is inside TMPDIR.
+        let config = home.join("config");
+        // The built-in catalog changes the tools by model name, and some models
+        // get a file tool. Replacing it gives every model the same tools. The
+        // catalog cannot be empty, so its only entry is a name nobody requests.
+        let catalog = config.join("models.json");
+        fs::write(
+            &catalog,
+            json!({"models":[{
+                "slug": "abot-unused",
+                "display_name": "abot-unused",
+                "supported_reasoning_levels": [],
+                "shell_type": "disabled",
+                "visibility": "none",
+                "supported_in_api": false,
+                "priority": 0,
+                "support_verbosity": false,
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "experimental_supported_tools": [],
+                "base_instructions": ""
+            }]})
+            .to_string(),
+        )?;
+        let mut servers = json!({});
+        if !agent.tools.is_empty() {
+            let mut abot = server(agent)?;
+            abot["enabled_tools"] = json!(agent.tools);
+            abot["required"] = json!(true);
+            servers["abot"] = abot;
+        }
+        let settings = json!({
+            "model": model,
+            "model_provider": "abot",
+            "model_catalog_json": catalog.to_str().ok_or(Error::InvalidProfile)?,
+            "approval_policy": "never",
+            "sandbox_mode": "read-only",
+            "web_search": "disabled",
+            "project_doc_max_bytes": 0,
+            "check_for_update_on_startup": false,
+            "analytics": {"enabled": false},
+            "agents": {"enabled": false},
+            "model_providers": {"abot": {
+                "name": "abot",
+                "base_url": format!("http://{address}/v1"),
+                "env_key": KEY,
+                "wire_api": "responses",
+                "request_max_retries": 0,
+                "stream_max_retries": 0
+            }},
+            "features": {
+                "apps": false,
+                "browser_use": false,
+                "goals": false,
+                "hooks": false,
+                "image_generation": false,
+                "memories": false,
+                "plugins": false,
+                // A snapshot would hold the exported key.
+                "shell_snapshot": false,
+                "shell_tool": false,
+                "sleep_tool": false,
+                "tool_suggest": false,
+                "unified_exec": false,
+                "view_image": false
+            },
+            "mcp_servers": servers
+        });
+        fs::write(
+            config.join("config.toml"),
+            toml::to_string(&settings).map_err(|_| Error::InvalidProfile)?,
+        )?;
+        command.env("CODEX_HOME", config).env(KEY, token).args([
+            "exec",
+            "--strict-config",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-rules",
+            "--json",
+            "-",
+        ]);
+        Ok(())
+    }
+
+    /// Codex without the key. It uses the account's own home if none is set,
+    /// even to print its version.
+    pub(super) fn command(executable: &Path, home: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .current_dir(home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("TMPDIR", home.join("tmp"))
+            .env("CODEX_HOME", home.join("config"));
+        command
+    }
+
+    /// Codex merges system and managed settings with the private ones. They can
+    /// add MCP servers or replace the gateway, so refuse any before the prompt.
+    pub(super) fn check_settings(
+        executable: &Path,
+        home: &Path,
+        deadline: Instant,
+        lock: &fs::File,
+    ) -> Result<()> {
+        let input = [
+            json!({"id":1,"method":"initialize",
+                "params":{"clientInfo":{"name":"abot","version":env!("CARGO_PKG_VERSION")}}}),
+            json!({"method":"initialized"}),
+            json!({"id":2,"method":"configRequirements/read"}),
+            json!({"id":3,"method":"config/read","params":{"includeLayers":true}}),
+        ]
+        .map(|message| format!("{message}\n"))
+        .concat();
+        let (mut unmanaged, mut private) = (None, None);
+        let ended = super::super::process::exchange(
+            command(executable, home).args(["app-server", "--strict-config"]),
+            input.as_bytes(),
+            true,
+            deadline,
+            MAX_INPUT,
+            lock,
+            &mut |line| {
+                let Some(line) = line else {
+                    return Ok(());
+                };
+                let message: Value =
+                    serde_json::from_slice(line).map_err(|_| Error::AgentFailed)?;
+                let result = &message["result"];
+                if message["id"] == 2 {
+                    unmanaged = Some(result.get("requirements") == Some(&Value::Null));
+                } else if message["id"] == 3 {
+                    private = Some(result["layers"].as_array().is_some_and(|layers| {
+                        let user = |layer: &&Value| layer["name"]["type"] == "user";
+                        layers.iter().filter(user).count() == 1
+                            && layers
+                                .iter()
+                                .all(|layer| user(&layer) || layer["config"] == json!({}))
+                    }));
+                }
+                // The server never ends by itself. Stop it once both are known.
+                match (unmanaged, private) {
+                    (Some(_), Some(_)) => Err(Error::AgentFailed),
+                    _ => Ok(()),
+                }
+            },
+        );
+        match (unmanaged, private, ended) {
+            (Some(true), Some(true), _) => Ok(()),
+            (None, _, Err(e)) | (_, None, Err(e)) => Err(e),
+            _ => Err(Error::AgentFailed),
+        }
+    }
+
+    /// The state of the one turn, updated with each event while the host runs.
+    #[derive(Default)]
+    pub(super) struct Turn {
+        reply: Option<String>,
+        completed: bool,
+    }
+
+    impl Turn {
+        pub(super) fn event(&mut self, line: &[u8]) -> Result<()> {
+            let event: Value = serde_json::from_slice(line).map_err(|_| Error::AgentFailed)?;
+            // The completion must be the last event.
+            if self.completed || event["type"] == "turn.failed" {
+                return Err(Error::AgentFailed);
+            }
+            self.completed = event["type"] == "turn.completed";
+            let Some(item) = event.get("item") else {
+                return Ok(());
+            };
+            match item["type"].as_str() {
+                Some("agent_message") if event["type"] == "item.completed" => {
+                    self.reply = item["text"]
+                        .as_str()
+                        .filter(|_| matches!(item["phase"].as_str(), None | Some("final_answer")))
+                        .map(str::to_owned);
+                }
+                Some("agent_message" | "reasoning" | "error") => {}
+                // Every other item, known or not, is a tool call. Text before
+                // it is a comment, not the reply.
+                _ => self.reply = None,
+            }
+            Ok(())
+        }
+
+        pub(super) fn result(self, code: i32) -> Result<String> {
+            self.reply
+                .filter(|text| code == 0 && self.completed && !text.trim().is_empty())
+                .ok_or(Error::AgentFailed)
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 mod fixtures;
 use abot_core::{Bot, Outcome, Request, Result, Runner};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -45,6 +46,18 @@ const HOSTS: [(&str, &str); 2] = [
 const BIN: &str = "suite/abot/fixtures";
 
 struct Fixture(TempDir);
+
+/// A gateway owned by these tests. It closes every connection without an answer.
+fn gateway() -> String {
+    static GATEWAY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let start = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        address
+    };
+    GATEWAY.get_or_init(start).clone()
+}
 
 fn clean(bytes: &[u8]) {
     let data = String::from_utf8_lossy(bytes);
@@ -97,6 +110,7 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
 "#,
         );
         f.executable("fake-claude", include_str!("fixtures/host.sh"));
+        f.executable("fake-codex", include_str!("fixtures/codex.sh"));
         f
     }
 
@@ -112,10 +126,14 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn profile(&self, host: &str, marker: &str, on_prem: bool, mode: &str) {
-        self.write(
-            "suite/abot/config.toml",
-            &fixtures::profile(self.root(), host, marker, on_prem),
-        );
+        let mut profile = fixtures::profile(self.root(), host, marker, on_prem);
+        if host == "codex" {
+            // The relay connects to the gateway even for the fake host.
+            let gateway = gateway();
+            profile = profile.replace("127.0.0.1:9876", &gateway);
+            self.write(&format!("{BIN}/gateway"), &gateway);
+        }
+        self.write("suite/abot/config.toml", &profile);
         self.write(&format!("{BIN}/mode"), &format!("{mode}\n"));
     }
     fn command(&self) -> Command {
@@ -151,20 +169,27 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
             assert!(!self.root().join("resolver-calls").exists());
             return;
         }
-        let config: Value =
-            serde_json::from_slice(&fs::read(dir.join("config-copy")).unwrap()).unwrap();
-        assert_eq!(
-            config,
-            json!({"mcpServers":{"abot":{
-                "command":Path::new(env!("CARGO_BIN_EXE_abot")).canonicalize().unwrap(),
-                "args":["mcp","--root",self.root().canonicalize().unwrap()]
-            }}})
-        );
+        let mut server = json!({
+            "command":Path::new(env!("CARGO_BIN_EXE_abot")).canonicalize().unwrap(),
+            "args":["mcp","--root",self.root().canonicalize().unwrap()]
+        });
         let entries = fs::read_to_string(dir.join("launches")).unwrap();
         assert_eq!(entries.lines().count(), expected);
         for line in entries.lines() {
             let parts: Vec<_> = line.split('|').collect();
-            assert_eq!(parts[2], "2");
+            if parts[2] == "codex" {
+                server["enabled_tools"] = json!(["abot_show"]);
+                server["required"] = json!(true);
+                assert_eq!(
+                    self.codex_config(),
+                    codex_config(parts[1], json!({"abot":server}))
+                );
+            } else {
+                let config = fs::read(dir.join("config-copy")).unwrap();
+                let config: Value = serde_json::from_slice(&config).unwrap();
+                assert_eq!(config, json!({"mcpServers":{"abot":server}}));
+                assert_eq!(parts[2], "2");
+            }
             assert!(!Path::new(parts[1]).exists());
             let pid = parts[0].parse::<u32>().unwrap();
             assert!(
@@ -177,6 +202,19 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
                     .success()
             );
         }
+    }
+    fn codex_config(&self) -> Value {
+        let config = self.root().join(BIN).join("config-copy");
+        let mut config: Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+        // The relay gets a free port for each run.
+        let url = &mut config["model_providers"]["abot"]["base_url"];
+        let address = url
+            .as_str()
+            .and_then(|url| url.strip_prefix("http://")?.strip_suffix("/v1"))
+            .unwrap();
+        assert!(address.starts_with("127.0.0.1:") && address != gateway());
+        *url = json!("relay");
+        config
     }
     fn mcp(&self, requests: Vec<Value>) -> Vec<Value> {
         let lines = requests
@@ -194,15 +232,48 @@ printf '{"skillMd":"%s/SKILL.md"}' "$PWD"
     }
 }
 
+// Every setting given to Codex. A new one needs a new conformance run.
+fn codex_config(home: &str, servers: Value) -> Value {
+    json!({
+        "model": "synthetic",
+        "model_provider": "abot",
+        "model_catalog_json": format!("{home}/config/models.json"),
+        "approval_policy": "never",
+        "sandbox_mode": "read-only",
+        "web_search": "disabled",
+        "project_doc_max_bytes": 0,
+        "check_for_update_on_startup": false,
+        "analytics": {"enabled": false},
+        "agents": {"enabled": false},
+        "model_providers": {"abot": {
+            "name": "abot",
+            "base_url": "relay",
+            "env_key": "ABOT_GATEWAY_KEY",
+            "wire_api": "responses",
+            "request_max_retries": 0,
+            "stream_max_retries": 0
+        }},
+        "features": {
+            "apps": false, "browser_use": false, "goals": false, "hooks": false,
+            "image_generation": false, "memories": false, "plugins": false,
+            "shell_snapshot": false, "shell_tool": false, "sleep_tool": false,
+            "tool_suggest": false, "unified_exec": false, "view_image": false
+        },
+        "mcp_servers": servers
+    })
+}
+
 #[test]
-fn t1_claude_receipts_and_cleanup() {
-    for (mode, code, launches, reason) in [
+fn t1_receipts_and_cleanup() {
+    for ((mode, code, launches, reason), (host, marker)) in [
         ("success", 0, 1, ""),
         ("exhaust", 1, 1, "turn_limit"),
         ("timeout", 1, 1, "timeout"),
         ("closed", 1, 1, "timeout"),
-    ] {
-        let (host, marker) = HOSTS[0];
+    ]
+    .into_iter()
+    .flat_map(|case| HOSTS.map(|host| (case, host)))
+    {
         let f = Fixture::new();
         f.profile(host, marker, true, mode);
         f.enable();
@@ -631,12 +702,11 @@ fn t8_ac2_codex_marker_matches_host_contract_without_leaking() {
     let f = Fixture::new();
     f.profile("codex", "CODEX_THREAD_ID = '스레드-b2'", true, "success");
     f.enable();
-    let receipt = f.run(1);
-    assert_eq!(receipt["reason"], "invalid_profile");
+    assert_eq!(f.run(0)["status"], "success");
     for entry in fs::read_dir(f.root().join(".abot/state/runs")).unwrap() {
         clean(&fs::read(entry.unwrap().path()).unwrap());
     }
-    f.launches(0);
+    f.launches(1);
     for (host, _) in HOSTS {
         for bad in [
             "CODEX_THREAD_ID = ''",
@@ -726,7 +796,7 @@ fn agent_preflight_refuses_before_prompt_or_request() {
                     "zone",
                     "model",
                     "version",
-                    "Claude",
+                    "host",
                     "binary",
                     "owner",
                     "permissions",
@@ -905,6 +975,247 @@ fn claude_success_requires_every_condition_and_keeps_diagnostics_private() {
             receipt["status"]
         );
     }
+}
+
+#[test]
+fn codex_success_requires_every_condition_within_the_request_limit() {
+    for (mode, reason) in [
+        ("success", ""),
+        ("no-call", ""),
+        ("two-messages", ""),
+        ("phased", ""),
+        ("continued", ""),
+        ("many-calls", ""),
+        ("commentary", "agent_failed"),
+        ("partial", "agent_failed"),
+        ("no-newline", ""),
+        ("exhaust", "turn_limit"),
+        ("limit-quiet", "turn_limit"),
+        ("limit-closed", "turn_limit"),
+        ("limit-success", "turn_limit"),
+        ("limit-failed", "turn_limit"),
+        ("unknown", "agent_failed"),
+        ("exit", "agent_failed"),
+        ("failed", "agent_failed"),
+        ("failed-zero", "agent_failed"),
+        ("not-completed", "agent_failed"),
+        ("completed-twice", "agent_failed"),
+        ("completed-early", "agent_failed"),
+        ("silent", "agent_failed"),
+        ("blank", "agent_failed"),
+        ("comment", "agent_failed"),
+        ("pending", "agent_failed"),
+        ("overlap", "agent_failed"),
+        ("cut", "agent_failed"),
+        ("key", "invalid_output"),
+        ("key-file", "invalid_output"),
+        ("address", "invalid_output"),
+    ] {
+        let f = Fixture::new();
+        f.write(
+            ".abot/bots/brief.toml",
+            &SPEC.replace("timeout_sec = 2", "timeout_sec = 15"),
+        );
+        f.profile("codex", HOSTS[1].1, true, mode);
+        f.enable();
+        let start = Instant::now();
+        let receipt = f.run(i32::from(!reason.is_empty()));
+        // The count stops a looping host long before the deadline.
+        assert!(start.elapsed() < Duration::from_secs(8), "{mode}");
+        let artifact = f.root().join("out/brief.md");
+        if reason.is_empty() {
+            assert_eq!(receipt["status"], "success", "{mode}");
+            assert_eq!(fs::read(artifact).unwrap(), b"RESPONSE_MARKER");
+        } else {
+            assert_eq!(receipt["reason"], reason, "{mode}");
+            assert!(!artifact.exists());
+            let state = fs::read(f.root().join(".abot/state/brief.json")).unwrap();
+            clean(&state);
+            let state: Value = serde_json::from_slice(&state).unwrap();
+            assert!(state["checkpoint"].is_null());
+        }
+        f.launches(1);
+        for entry in fs::read_dir(f.root().join(".abot/state/runs")).unwrap() {
+            clean(&fs::read(entry.unwrap().path()).unwrap());
+        }
+        // Fixture::mcp checks both streams of every response.
+        f.mcp(vec![tool("abot_runs", json!({}))]);
+    }
+}
+
+#[test]
+fn codex_settings_hold_without_tools_and_with_a_hostile_model_name() {
+    let f = Fixture::new();
+    f.write(
+        ".abot/bots/brief.toml",
+        &SPEC.replace("[\"abot_show\"]", "[]"),
+    );
+    f.profile("codex", HOSTS[1].1, true, "success");
+    let model = "a\"\n[features]\nshell_tool = true\n#";
+    let config = f.root().join("suite/abot/config.toml");
+    let profile = fs::read_to_string(&config)
+        .unwrap()
+        .replace("'synthetic'", &json!(model).to_string());
+    fs::write(config, profile).unwrap();
+    f.enable();
+    assert_eq!(f.run(0)["status"], "success");
+    let launches = fs::read_to_string(f.root().join(BIN).join("launches")).unwrap();
+    let mut expected = codex_config(launches.split('|').nth(1).unwrap(), json!({}));
+    expected["model"] = json!(model);
+    assert_eq!(f.codex_config(), expected);
+    let models = fs::read(f.root().join(BIN).join("models-copy")).unwrap();
+    let models: Value = serde_json::from_slice(&models).unwrap();
+    assert_eq!(models["models"].as_array().unwrap().len(), 1);
+    assert_eq!(models["models"][0]["slug"], "abot-unused");
+}
+
+#[test]
+fn codex_refuses_system_and_managed_settings_before_the_prompt() {
+    for (mode, reason) in [
+        ("managed-requirements", "agent_failed"),
+        ("managed-system", "agent_failed"),
+        ("managed-device", "agent_failed"),
+        ("managed-two-users", "agent_failed"),
+        ("managed-exit", "agent_failed"),
+        ("managed-invalid", "agent_failed"),
+        ("managed-error", "agent_failed"),
+        ("managed-hang", "timeout"),
+    ] {
+        let f = Fixture::new();
+        f.profile("codex", HOSTS[1].1, true, mode);
+        f.enable();
+        let out = f.run_output();
+        if reason == "agent_failed" {
+            assert_hint(
+                &serde_json::from_slice(&out.stderr).unwrap(),
+                &["managed settings", "/etc/codex/config.toml"],
+            );
+        }
+        let receipt: Value = serde_json::from_slice(&checked(out, 1)).unwrap();
+        assert_eq!(receipt["reason"], reason, "{mode}");
+        assert!(!f.root().join(BIN).join("launches").exists());
+    }
+}
+
+fn alive(pid: &str) -> bool {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8(out.stdout).unwrap();
+    !stat.trim().is_empty() && !stat.starts_with('Z')
+}
+
+#[test]
+fn codex_server_outside_the_host_group_ends_with_the_host() {
+    for (mode, signal, reason, busy) in [
+        ("success", None, "", false),
+        ("exhaust", None, "turn_limit", false),
+        ("exit", None, "agent_failed", false),
+        ("timeout", None, "timeout", false),
+        ("timeout", Some(Signal::TERM), "interrupted", false),
+        ("timeout", Some(Signal::TERM), "interrupted", true),
+        ("timeout", Some(Signal::KILL), "", false),
+    ] {
+        let f = Fixture::new();
+        if busy {
+            // The server reads all of these before it looks at its input again.
+            let run = json!({"bot":"brief","at":1,"elapsed_ms":1,"status":"success"}).to_string();
+            fs::create_dir_all(f.root().join(".abot/state/runs")).unwrap();
+            for n in 0..5000 {
+                f.write(&format!(".abot/state/runs/brief-1-{n}.json"), &run);
+            }
+            f.write(&format!("{BIN}/busy"), "");
+        }
+        let timeout = if signal.is_some() { 15 } else { 3 };
+        f.write(
+            ".abot/bots/brief.toml",
+            &SPEC.replace("timeout_sec = 2", &format!("timeout_sec = {timeout}")),
+        );
+        f.profile("codex", HOSTS[1].1, true, mode);
+        let bin = f.root().join(BIN);
+        fs::write(bin.join("serve"), "").unwrap();
+        f.enable();
+        let mut child = f
+            .command()
+            .args(["run", "brief"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !bin.join("ready").exists() {
+            assert!(child.try_wait().unwrap().is_none(), "{mode}");
+            assert!(start.elapsed() < Duration::from_secs(5), "{mode}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let server = fs::read_to_string(bin.join("server")).unwrap();
+        let launches = fs::read_to_string(bin.join("launches")).unwrap();
+        let signalled = Instant::now();
+        if let Some(signal) = signal {
+            assert!(alive(&server));
+            if busy {
+                // Only the ping has an answer, so the server is still reading.
+                let home = Path::new(launches.split('|').nth(1).unwrap());
+                let replies = fs::read_to_string(home.join("replies")).unwrap();
+                assert_eq!(replies.lines().count(), 1);
+            }
+            kill_process(Pid::from_child(&child), signal).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        // The host dies after the signal and before its parent exits.
+        let ended = if signal.is_some() {
+            signalled
+        } else {
+            Instant::now()
+        };
+        let mut host = launches.split('|');
+        let pid = host.next().unwrap();
+        while alive(&server) || alive(pid) {
+            assert!(
+                ended.elapsed() < Duration::from_secs(2),
+                "{mode} {signal:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let home = Path::new(host.next().unwrap());
+        if signal == Some(Signal::KILL) {
+            assert!(out.stdout.is_empty());
+            fs::remove_file(bin.join("serve")).unwrap();
+            f.write(&format!("{BIN}/mode"), "success\n");
+            // The guard holds the lock until the old group is stopped.
+            let lock = fs::File::open(f.root().join(".abot/state/brief.lock")).unwrap();
+            while lock.try_lock().is_err() {
+                assert!(ended.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(lock);
+            assert_eq!(f.run(0)["status"], "success");
+        } else {
+            let receipt = checked(out, i32::from(!reason.is_empty()));
+            let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+            if reason.is_empty() {
+                assert_eq!(receipt["status"], "success");
+            } else {
+                assert_eq!(receipt["reason"], reason, "{mode}");
+            }
+        }
+        assert!(!home.exists(), "{mode} {signal:?}");
+    }
+}
+
+#[test]
+fn codex_version_must_match_before_the_key_is_read() {
+    let f = Fixture::new();
+    f.profile("codex", HOSTS[1].1, true, "success");
+    let config = f.root().join("suite/abot/config.toml");
+    let profile = fs::read_to_string(&config).unwrap();
+    fs::write(config, profile.replace("0.180.0", "0.180")).unwrap();
+    fs::remove_file(f.root().join("synthetic-key-file")).unwrap();
+    f.enable();
+    assert_eq!(f.run(1)["reason"], "host_version_mismatch");
+    assert!(f.root().join(BIN).join("probed").exists());
+    assert!(!f.root().join(BIN).join("launches").exists());
 }
 
 #[test]

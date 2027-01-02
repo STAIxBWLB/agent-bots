@@ -107,6 +107,10 @@ struct Fixture(TempDir, TempDir);
 
 impl Fixture {
     fn new(mode: &str, spec: &str) -> Self {
+        Self::with_host("claude", mode, spec)
+    }
+
+    fn with_host(host: &str, mode: &str, spec: &str) -> Self {
         let f = Self(tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let root = f.root();
         let bin = root.join(BIN);
@@ -115,11 +119,16 @@ impl Fixture {
         fs::write(root.join(DECL), spec).unwrap();
         fs::write(root.join("item"), "INPUT_MARKER").unwrap();
         fs::write(root.join("SKILL.md"), "SKILL_MARKER").unwrap();
-        let profile = fixtures::profile(root, "claude", "CLAUDECODE = '1'", true);
+        let (marker, script) = if host == "codex" {
+            ("CODEX_THREAD_ID = 'fixture'", fixtures::codex_script(HOST))
+        } else {
+            ("CLAUDECODE = '1'", HOST.to_owned())
+        };
+        let profile = fixtures::profile(root, host, marker, true);
         fs::write(root.join("suite/abot/config.toml"), profile).unwrap();
-        for name in ["askill", "fake-claude"] {
+        for name in ["askill", &format!("fake-{host}")] {
             let file = bin.join(name);
-            fs::write(&file, HOST).unwrap();
+            fs::write(&file, &script).unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         }
         f.mode(mode);
@@ -320,8 +329,11 @@ impl Drop for Running {
 
 #[test]
 fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
-    for mode in ["ignore", "closed", "fork", "resolver"] {
-        let f = Fixture::new(mode, SPEC);
+    for (host, mode) in ["claude", "codex"]
+        .into_iter()
+        .flat_map(|host| ["ignore", "closed", "fork", "resolver"].map(|mode| (host, mode)))
+    {
+        let f = Fixture::with_host(host, mode, SPEC);
         let mut active = f.start();
         let home = f.home();
         assert_eq!(
@@ -331,7 +343,12 @@ fn t1_forced_kill_stops_hosts_descendants_and_resolver() {
         active.force();
         assert!(home.is_dir());
         if mode != "resolver" {
-            assert!(home.join("host.json").is_file() && !home.join("input.json").exists());
+            let config = if host == "codex" {
+                "config/config.toml"
+            } else {
+                "host.json"
+            };
+            assert!(home.join(config).is_file() && !home.join("input.json").exists());
         }
         assert!(f.receipts().is_empty());
         f.mode("retry");
@@ -375,18 +392,21 @@ fn t1_immediate_retry_never_overlaps_the_old_host_group() {
 
 #[test]
 fn t1_normal_exits_reap_helpers_and_keep_private_data_local() {
-    for (mode, reason) in [
-        ("normal", ""),
-        ("fail", "agent_failed"),
-        ("timeout", "timeout"),
-        ("fork", "interrupted"),
-    ] {
+    for (host, (mode, reason)) in ["claude", "codex"].into_iter().flat_map(|host| {
+        [
+            ("normal", ""),
+            ("fail", "agent_failed"),
+            ("timeout", "timeout"),
+            ("fork", "interrupted"),
+        ]
+        .map(|case| (host, case))
+    }) {
         let spec = if mode == "timeout" {
             SPEC.replace("timeout_sec = 10", "timeout_sec = 2")
         } else {
             SPEC.to_owned()
         };
-        let f = Fixture::new(mode, &spec);
+        let f = Fixture::with_host(host, mode, &spec);
         let mut active = f.start();
         let home = f.home();
         f.private_status();
@@ -464,7 +484,7 @@ fn t2_cleanup_precedes_loading_and_confirming_the_declaration() {
 
 #[test]
 fn t2_reject_foreign_or_unremovable_private_directories() {
-    let f = Fixture::new("ignore", SPEC);
+    let f = Fixture::with_host("codex", "ignore", SPEC);
     let root = f.root();
     f.start().force();
     let home = f.home();
@@ -536,7 +556,7 @@ fn t2_reject_foreign_or_unremovable_private_directories() {
 #[test]
 fn t2_one_interruption_survives_repeated_recovery_and_replays_input() {
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
-    let f = Fixture::new("retry", &spec);
+    let f = Fixture::with_host("codex", "retry", &spec);
     assert_eq!(f.run(0)["status"], "success");
     let checkpoint = f.state()["checkpoint"].clone();
     fs::write(f.root().join("item"), "new input").unwrap();
@@ -627,7 +647,7 @@ fn t2_killed_chat_resolver_counts_once_toward_quota() {
 
 #[test]
 fn t3_remove_only_the_interrupted_bots_staging_files() {
-    let f = Fixture::new("closed", SPEC);
+    let f = Fixture::with_host("codex", "closed", SPEC);
     f.start().force();
     let names = [
         "out/.brief.md.tmp",
@@ -679,7 +699,7 @@ fn t2_recover_after_workspace_move_and_temp_root_change() {
 #[test]
 fn t2_pending_path_violation_pauses_until_reconfirmed() {
     for name in ["out", DECL] {
-        let f = Fixture::new("ignore", SPEC);
+        let f = Fixture::with_host("codex", "ignore", SPEC);
         f.start().force();
         let original = f.state();
         let target = f.root().join(name);
@@ -872,9 +892,9 @@ fn t19_ac2_cleanup_keeps_failure() {
 fn after_publication(failed: bool, enable: bool) {
     let spec = SPEC.replace("pause_after_failures = 2", "pause_after_failures = 1");
     let f = if failed {
-        Fixture::new("fail", &spec)
+        Fixture::with_host("codex", "fail", &spec)
     } else {
-        Fixture::new("normal", SPEC)
+        Fixture::with_host("codex", "normal", SPEC)
     };
     if !failed {
         let mut state = f.state();
@@ -937,7 +957,7 @@ fn t19_ac3_enable_settles_before_reset() {
 
 #[test]
 fn t19_upgrade_does_not_guess_from_bot_and_second() {
-    let f = Fixture::new("normal", SPEC);
+    let f = Fixture::with_host("codex", "normal", SPEC);
     let reserved = publish(&f, false, 0);
     let dir = f.root().join(".abot/state/runs");
     let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
