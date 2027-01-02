@@ -96,6 +96,34 @@ ABOT_CLAUDE_BIN=/absolute/path/to/claude ABOT_CODEX_BIN=/absolute/path/to/native
 
 To check one host, add `pinned_claude` or `pinned_codex` before `--`.
 
+## Check network destinations
+
+Repeat this check on macOS when you change a version pin. Use only synthetic input and a loopback stub as the gateway.
+
+This sandbox profile allows everything but makes the kernel log each outbound connection that does not go to the local machine, and each use of the DNS service. Child processes are included.
+
+```text
+(version 1)
+(allow default)
+(allow network-outbound (with report))
+(allow network-outbound (remote ip "localhost:*"))
+```
+
+Save it as `observe.sb`. Watch the log in one terminal and run the bot in another:
+
+```bash
+/usr/bin/log stream --style compact --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "network-outbound"'
+```
+
+```bash
+sandbox-exec -f observe.sb /usr/bin/nc -z -w1 192.0.2.1 10001
+sandbox-exec -f observe.sb abot run <id>
+```
+
+The first command tries an unused documentation address and must appear in the log as `nc`. No line may name `abot`, `claude` or `codex`. Include a run of more than a minute, a refused request and a killed run.
+
+On 2027-01-02, Claude Code 2.1.358 and codex-cli 0.180.0 passed. Started without the settings of `abot`, both tried DNS and port 443 at once. The check only observes. It does not cover Linux, longer runs or connections that a system service makes for the host.
+
 ## Interruptions and quotas
 
 - During skill resolution, the version check or host execution, SIGINT, SIGTERM and SIGHUP stop the child process group. The CLI removes temporary host files, records an interrupted attempt and exits 1. Check bot status before retrying. `abot run` handles these signals even if it inherits them as ignored, so `nohup` does not protect a run from SIGHUP.
@@ -136,31 +164,3 @@ Run `abot mcp` in the workspace for newline-delimited JSON-RPC on stdio. From an
 | `abot_logs` | `run_id` from `abot_runs` | Timing, known reason, pause state and artifact hash where available. Failed runs have the same `recovery` as in `abot_runs`. |
 
 The server projects metadata only. It never reads artifact bodies or runner profiles for these queries.
-
-## Check network destinations
-
-Repeat this check on macOS when you change a version pin. Use only synthetic input and a loopback stub as the gateway.
-
-This sandbox profile allows everything but makes the kernel log each outbound connection that does not go to the local machine, and each use of the DNS service. Child processes are included.
-
-```text
-(version 1)
-(allow default)
-(allow network-outbound (with report))
-(allow network-outbound (remote ip "localhost:*"))
-```
-
-Save it as `observe.sb`. Watch the log in one terminal and run the bot in another:
-
-```bash
-/usr/bin/log stream --style compact --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "network-outbound"'
-```
-
-```bash
-sandbox-exec -f observe.sb /usr/bin/nc -z -w1 192.0.2.1 10001
-sandbox-exec -f observe.sb abot run <id>
-```
-
-The first command tries an unused documentation address and must appear in the log as `nc`. No line may name `abot`, `claude` or `codex`. Include a run of more than a minute, a refused request and a killed run.
-
-On 2027-01-02, Claude Code 2.1.358 and codex-cli 0.180.0 passed. Started without the settings of `abot`, both tried DNS and port 443 at once. The check only observes. It does not cover Linux, longer runs or connections that a system service makes for the host.
